@@ -44,13 +44,13 @@ Without `-o`, output defaults to `{rom}_randomized.gba`. `--dump` ignores `--see
 - **Weapon rank**: `_adjust_weapon_ranks()` zeros ranks for weapon types the new class can't wield, uses class `baseWexp` as floor for supported types.
 - **Item pools** (`build_weapon_pools`): filters `stored_id == item_id`, `weapon_type ≤ 7`, `uses > 0`, `range > 0`. Excludes `MONSTER_BLOCKED_ITEM_IDS` (now includes dummy items 0x3D/0x44 and 0xBC–0xCD), `BALLISTA_ITEM_IDS` (Ballista 0x35, Iron Ballista 0x36, Killer Ballista 0x37), and `STORY_EXCLUSIVE_ITEM_IDS` (Rapier 0x09, Reginleif 0x78, Sieglinde 0x85, Siegmund 0x92). Staves (type 4) included with `might == 0`; non-staves need `might > 0`. Ballista also excluded from loot pools and weapon stat/effect randomization — they crash when wielded in normal combat. Set `item_randomization.include_ballista_items: true` to include ballista items in all randomization pools (enemies, events, loot, weapon stats/effects).
 - **Manakete inventory**: replaces all 4 slots with `[Dragonstone(0xAA), Vulnerary(0x6C), Vulnerary(0x6C), 0]`.
-- **Class growth rates** (`growth_randomization.class`): applied to JIDs 1–127 (all classes, including enemies). JID 128 would overlap the item table. Modes:
-  - `<number>` (e.g., `1.3`): scale all growths by factor, clamped to `min`/`max`.
-  - `'random_buff'`: each growth multiplied by `1.0 ± random(0, class_buff_range)`, clamped to `min`/`max`.
+- **Growth rates**: class growth changes (`growth_randomization.class`) are applied to JIDs 1–127 (all classes, including enemies). JID 128 would overlap the item table. Character and class modes:
+  - `<number>` (e.g., `1.3`): scale growths by factor, clamped to `min`/`max`.
+  - `'random_buff'`: each growth is multiplied by `1.0 + random(0, class_buff_range)`, clamped to `min`/`max`.
   - `'random'`: gaussian with optional `mean`/`stddev` (same as character mode).
   - `'shuffle'`: permutes the 7 growth values within each class.
   - `'pool'`: distributes `pool_total` across 7 stats (7 random weights normalized to total, clamped).
-- **Item mode**: `mode: random` (default) picks random weapons from pools for invalid class-weapon combos. `mode: shuffle` permutes all items across UD arrays.
+- **Item mode**: `enabled: false` disables inventory changes in either mode. `mode: random` (default) picks random weapons from pools for invalid class-weapon combos. `mode: shuffle` permutes all items across UD arrays.
 - **Prf weapon type fix** (`_fix_prf_weapon_types`): After class randomization, Rapier (0x09) and Sieglinde (0x85) get their weapon_type byte changed to a type Eirika's new class can wield. Reginleif (0x78) and Siegmund (0x92) get the same treatment for Ephraim's new class. Also sets the character lock Ability 4 byte (offset 0x21) to 0x0A (10 for Eirika) or 0x14 (20 for Ephraim), so the weapons check PID instead of class. Additionally copies the lord-class attribute lock bits (Eirika Lord: bits 17+28 = 0x10020000; Ephraim Lord: bit 29 = 0x20000000) into the character's PersonalInfo attributes at offset 0x28, so the character can equip locked items regardless of their current class. Only triggers when the character's class was randomized. Character lock is set unconditionally for randomized characters; weapon_type is only changed when the new class has at least one weapon proficiency. Prefers keeping the original type if still usable; otherwise picks the first available type from the new class.
 - **Weapon effects** (`weapon_effects`): Controlled by config sub-section with per-effect % chances. Brave and Reaver are **attribute bits** at `ItemData.offset 0x08` (brave = bit 5/0x20, reaver = bit 8/0x100), not `weapon_effect_id` at offset 0x1F. They are applied as independent per-item rolls: each existing weapon independently gains brave/reaver with the configured % chance, orthogonal to other effects. Poison, Nosferatu, Eclipse, Devil, and Stone use weighted selection from `effect_map` (offset 0x1F) — the `enabled` key controls the overall % chance a weapon receives one of these effects; sub-keys are relative weights. All effect types can coexist (brave + reaver + poison is possible).
 - **Class-locked items** (`CLASS_LOCKED_ITEM_RESTRICTIONS`): A module-level dict mapping item_id → set of allowed JIDs for items with attribute bit 12 (0x1000) set at offset 0x08. Currently contains Shamshir (0x0C) → `{MYRMIDON, MYRMIDON_F, SWORDMASTER, SWORDMASTER_F}`. Applied at two levels:
@@ -91,16 +91,16 @@ Two code paths must both be patched:
 - **(A) Function table** at `0x08057DD0` (items `0x62–0x74`): handler loads byte-per-class table, `table[class_id] != 0` → usable.
 - **(B) USE_EFFECT dispatch** at `0x08029234` (all items): handler at `0x080293E8` (use_eff=0x2D) loads terminated JID list at `0x088ADF76` (31 JIDs + terminator, loop checks class_id match).
 
-Phases (in `randomize_promotion_items`):
+Universal-table phases (in `randomize_promotion_items`, only when `master_seal_universal` is true):
 1. Zero non-MS byte-per-class tables (`0x62-0x68`) except MS table `0x0880CA0F`.
 2. Fill ALL byte-per-class tables (`0x64-0x68, 0x88`) with `0x01` + per-class `promo_jid+1`.
 3. Function table: entries 0–1 redirect to MS stub (`0x08057E5C`); entries 2–6 preserved at original handler addrs so FE Builder can trace them to filled tables.
 4. Class-specific tables: write `promo_jid+1` for items `0x62-0x69`. **Class 20 excluded** — its table at `0x0880D22F` + item offset overflows into pointer table at `0x0880D270`, corrupting entries 8-10. Phase 4b redirects class 20's handler to MS stub.
 5. Redirect ALL 12 USE_EFFECT literal pools (including sub-dispatch for old use_eff `0x19–0x1D` at `0x08029398–0x080293B8`) to `0x088ADF76`. Phase 5b replaces invalid JIDs `0x7E`/`0x7F` with lords `0x01`/`0x02`.
-6. Set `use_eff=0x2D` on all 10 promotion items (`0x64-0x68, 0x88, 0x8A, 0x97, 0x98, 0x99`).
-7. Replace promo items in UD arrays with Master Seal `0x88`.
-8. Copy MS icon/name/desc/effect to other promo items (preserves `number` field at offset 6).
-9. Full-ROM GiveItem (`0x1E`) scan for promo items missed by UD scan.
+6. Only in universal mode, set `use_eff=0x2D` on all promotion items (`0x64-0x68, 0x88, 0x8A, 0x97, 0x98, 0x99`); vanilla mode preserves original item effects.
+7. When `replace_distribution` is enabled, replace promo items in UD arrays and GiveItem events with Master Seal `0x88`.
+8. Only in universal mode, copy MS item data to other promo items (preserves `number` field at offset 6).
+9. After enemy and loot randomization scans complete, `_replace_promotion_chests` uses the original ROM chest locations to replace original promo chest rewards with Master Seal `0x88`.
 
 **Key addresses**: `PROMO_FUNCTION_TABLE=0x08057DD0`, `PROMO_ITEM_TABLES=0x0880C848+`, `PROMO_CLASS_TABLE_BASE=0x0880CD1B`, `terminated_list=0x088ADF76`, `MS_table=0x0880CA0F`. FE Builder reads literal pools from handler code — all must point to `0x088ADF76` for Phase 5 to appear correct.
 

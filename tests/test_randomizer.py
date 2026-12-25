@@ -26,11 +26,13 @@ from fe8.fe8rom import (
     CHAPTER_ASSET_TABLE,
     CHAPTER_DATA_TABLE,
     CHAPTER_INFO_SIZE,
+    CHARACTER_TABLE_ADDR,
     CLASS_COUNT,
     CLASS_TABLE_ADDR,
     ITEM_DATA_SIZE,
     ITEM_TABLE_ADDR,
     JINFO_SIZE,
+    PINFO_SIZE,
     PALETTE_SET_SIZE,
     PALETTE_TABLE_ADDR,
     reset_palette_allocator,
@@ -50,8 +52,11 @@ from fe8.randomizer import (
     _get_con_rules,
     _parse_omit_classes,
     _randomize_stat,
+    _randomize_player_unit_items,
+    _replace_promotion_chests,
     parse_player_units_override,
     randomize_growths,
+    randomize_promotion_items,
     _scan_chapter_ud_arrays,
     _scan_chest_items,
     _scan_giveitem_events,
@@ -61,6 +66,7 @@ from fe8.randomizer import (
     _union_weapon_types,
 )
 from fe8.validation import validate_randomized_rom, validate_rom_data
+from fe8 import randomizer as randomizer_module
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +466,128 @@ class TestClassGrowthTableBounds:
             "growth_randomization": {"class": 1.25},
         })
         assert bytes(rom.data[item_offset:item_offset + ITEM_DATA_SIZE]) == sentinel
+
+
+class TestPlayerGrowthModes:
+    def _make_rom(self):
+        rom = ROM.__new__(ROM)
+        rom.data = bytearray(16 * 1024 * 1024)
+        base = CHARACTER_TABLE_ADDR - ROM_BASE
+        for pid in PLAYABLE_PLAYABLE_PIDS:
+            offset = base + (pid - 1) * PINFO_SIZE + 0x1C
+            rom.data[offset:offset + 7] = bytes([20, 25, 30, 35, 40, 45, 50])
+        return rom
+
+    def test_numeric_multiplier_scales_character_growths(self):
+        rom = self._make_rom()
+        randomize_growths(rom, {
+            "growth_randomization": {"character": 1.5},
+        })
+        offset = CHARACTER_TABLE_ADDR - ROM_BASE + (PID.EIRIKA - 1) * PINFO_SIZE + 0x1C
+        assert list(rom.data[offset:offset + 7]) == [30, 38, 45, 52, 60, 68, 75]
+
+    def test_random_buff_increases_or_preserves_character_growths(self):
+        rom = self._make_rom()
+        random.seed(2468)
+        randomize_growths(rom, {
+            "growth_randomization": {
+                "character": "random_buff",
+                "class_buff_range": 0.5,
+            },
+        })
+        offset = CHARACTER_TABLE_ADDR - ROM_BASE + (PID.EIRIKA - 1) * PINFO_SIZE + 0x1C
+        growths = list(rom.data[offset:offset + 7])
+        assert all(20 <= new <= old * 1.5 for new, old in zip(growths, [20, 25, 30, 35, 40, 45, 50]))
+        assert any(new > old for new, old in zip(growths, [20, 25, 30, 35, 40, 45, 50]))
+
+    def test_zero_multiplier_is_not_treated_as_disabled(self):
+        rom = self._make_rom()
+        randomize_growths(rom, {
+            "growth_randomization": {"character": 0.0},
+        })
+        offset = CHARACTER_TABLE_ADDR - ROM_BASE + (PID.EIRIKA - 1) * PINFO_SIZE + 0x1C
+        assert list(rom.data[offset:offset + 7]) == [0] * 7
+
+
+class TestDisabledInventoryShuffle:
+    def test_enabled_false_skips_shuffle_mode(self):
+        original_shuffle = randomizer_module._shuffle_unit_items
+
+        def unexpected_shuffle(*args, **kwargs):
+            raise AssertionError("disabled item randomization must not shuffle")
+
+        randomizer_module._shuffle_unit_items = unexpected_shuffle
+        try:
+            assert _randomize_player_unit_items(
+                None,
+                {"item_randomization": {"enabled": False, "mode": "shuffle"}},
+                set(), {}, [],
+            ) == 0
+        finally:
+            randomizer_module._shuffle_unit_items = original_shuffle
+
+
+class TestGuiConfigMerge:
+    def test_merge_preserves_yaml_only_nested_settings(self):
+        from fe8.gui import _merge_config
+
+        base = {
+            "item_randomization": {
+                "enabled": True,
+                "include_ballista_items": True,
+            },
+            "enemy_randomization": {
+                "gender_lock": True,
+                "boss_buffs": {"growths": {"mean": 42}},
+            },
+        }
+        ui_values = {
+            "item_randomization": {"enabled": False, "mode": "shuffle"},
+            "enemy_randomization": {"include_bosses": True},
+        }
+        merged = _merge_config(base, ui_values)
+
+        assert merged["item_randomization"]["enabled"] is False
+        assert merged["item_randomization"]["include_ballista_items"] is True
+        assert merged["enemy_randomization"]["gender_lock"] is True
+        assert merged["enemy_randomization"]["boss_buffs"]["growths"]["mean"] == 42
+        assert merged["enemy_randomization"]["include_bosses"] is True
+
+
+class TestPromotionDistribution:
+    def test_vanilla_restriction_mode_preserves_item_effect_and_replaces_chest(self):
+        rom = ROM.__new__(ROM)
+        rom.data = bytearray(16 * 1024 * 1024)
+        chapter_off = CHAPTER_DATA_TABLE - ROM_BASE
+        asset_off = CHAPTER_ASSET_TABLE - ROM_BASE
+        struct.pack_into("<I", rom.data, asset_off + 4, 0x08810000)
+        rom.data[chapter_off + 0x74] = 1
+        event_off = 0x00810000
+        struct.pack_into("<I", rom.data, event_off + 8, 0x08811000)
+        chest_off = 0x00811000
+        struct.pack_into("<IHHBBH", rom.data, chest_off, 0x07, 0x67, 0, 4, 5, 0x14)
+
+        item_table_off = ITEM_TABLE_ADDR - ROM_BASE
+        rom.data[item_table_off + 0x67 * ITEM_DATA_SIZE + 0x1E] = 0x1A
+        rom.data[item_table_off + 0x88 * ITEM_DATA_SIZE + 0x1E] = 0x2D
+        original_data = bytearray(rom.data)
+
+        rules = {
+            "promotion_items": {
+                "enabled": True,
+                "master_seal_universal": False,
+                "replace_distribution": True,
+            },
+        }
+        randomize_promotion_items(rom, rules, [])
+        assert struct.unpack_from("<H", rom.data, chest_off + 4)[0] == 0x67
+
+        assert _replace_promotion_chests(
+            rom, original_data, rules["promotion_items"]) == 1
+
+        assert struct.unpack_from("<H", rom.data, chest_off + 4)[0] == 0x88
+        assert rom.data[item_table_off + 0x67 * ITEM_DATA_SIZE + 0x1E] == 0x1A
+        assert rom.data[item_table_off + 0x88 * ITEM_DATA_SIZE + 0x1E] == 0x2D
 
 
 class TestPlayerOverridePairs:

@@ -1301,16 +1301,29 @@ def randomize_growths(rom: ROM, config: dict) -> None:
     stddev = rules.get('stddev', 10)
     pool_total = rules.get('pool_total', None)
 
-    if char_shuffle:
+    if char_shuffle or (
+        isinstance(char_shuffle, (int, float)) and not isinstance(char_shuffle, bool)
+    ):
         for pid in PLAYABLE_PLAYABLE_PIDS:
             cd = CharacterData(rom, pid)
             growths = [cd.growthHP, cd.growthPow, cd.growthSkl,
                        cd.growthSpd, cd.growthDef, cd.growthRes,
                        cd.growthLck]
-            if char_shuffle == 'shuffle':
+            if isinstance(char_shuffle, (int, float)) and not isinstance(char_shuffle, bool):
+                growths = [
+                    _scale_stat(g, float(char_shuffle), min_g, max_g)
+                    for g in growths
+                ]
+            elif char_shuffle == 'shuffle':
                 random.shuffle(growths)
             elif char_shuffle == 'random':
                 growths = [_randomize_stat(g, mean, stddev, min_g, max_g) for g in growths]
+            elif char_shuffle == 'random_buff':
+                buff_range = rules.get('class_buff_range', 0.5)
+                growths = [
+                    _scale_stat(g, 1.0 + random.uniform(0, buff_range), min_g, max_g)
+                    for g in growths
+                ]
             elif char_shuffle == 'pool':
                 base_total = pool_total if pool_total is not None else sum(growths)
                 growths = _distribute_growth_pool(base_total, min_g, max_g)
@@ -1319,7 +1332,9 @@ def randomize_growths(rom: ROM, config: dict) -> None:
              cd.growthLck) = growths
             cd.write(rom)
 
-    if class_shuffle:
+    if class_shuffle or (
+        isinstance(class_shuffle, (int, float)) and not isinstance(class_shuffle, bool)
+    ):
         count = 0
         # CLASS_COUNT includes the null JID 0 slot. JIDs 1..127 occupy the
         # class table; JID 128 aliases the first item-data record.
@@ -1812,6 +1827,17 @@ def _shuffle_unit_items(rom: ROM, ud_arrays: List[Tuple[int, int]]) -> int:
     return len(items_by_entry)
 
 
+def _randomize_player_unit_items(rom: ROM, config: dict, modified_pids: Set[int],
+                                 weapon_pools: dict,
+                                 ud_arrays: List[Tuple[int, int]]) -> int:
+    rules = config.get('item_randomization', {})
+    if not rules.get('enabled', True):
+        return 0
+    if rules.get('mode', 'random') == 'shuffle':
+        return _shuffle_unit_items(rom, ud_arrays)
+    return randomize_unit_items(rom, config, modified_pids, weapon_pools, ud_arrays)
+
+
 # ---------------------------------------------------------------------------
 # Prf weapon type fix
 # ---------------------------------------------------------------------------
@@ -1975,6 +2001,23 @@ def randomize_chest(rom: ROM, config: dict) -> int:
     return _randomize_chest(rom, chest_items, include_ballista)
 
 
+def _replace_promotion_chests(rom: ROM, original_data: bytearray,
+                              promotion_rules: dict) -> int:
+    """Replace original promotion-item chests after enemy/loot scans complete."""
+    if (not promotion_rules.get('enabled', True)
+            or not promotion_rules.get('replace_distribution', True)):
+        return 0
+
+    original_view = type("_ROMView", (), {})()
+    original_view.data = original_data
+    replaced = 0
+    for write_offset, item_id, pack_fmt in _scan_chest_items(original_view):
+        if item_id in PROMOTION_ITEM_IDS and item_id != MASTER_SEAL_ITEM_ID:
+            struct.pack_into(pack_fmt, rom.data, write_offset, MASTER_SEAL_ITEM_ID)
+            replaced += 1
+    return replaced
+
+
 # ---------------------------------------------------------------------------
 # Promotion items
 # ---------------------------------------------------------------------------
@@ -2082,14 +2125,16 @@ def randomize_promotion_items(rom: ROM, config: dict,
 
         _vprint("Applied Master Seal universal promotion")
 
-    # Phase 6: Force use_eff=0x2D on ALL promotion items
-    ms_item_off = rom_offset(ITEM_TABLE_ADDR) + MASTER_SEAL_ITEM_ID * ITEM_DATA_SIZE
-    ms_use_eff = data[ms_item_off + 0x1E]
-    for item_id in PROMOTION_ITEM_IDS:
-        dst_off = rom_offset(ITEM_TABLE_ADDR) + item_id * ITEM_DATA_SIZE
-        data[dst_off + 0x1E] = ms_use_eff
-        total += 1
-    _vprint(f"Set use_eff=0x{ms_use_eff:02X} for {len(PROMOTION_ITEM_IDS)} promotion items")
+    # Only switch the item effect when universal Master Seal behavior is on.
+    # Otherwise preserve each item's vanilla promotion handler and restrictions.
+    if rules.get('master_seal_universal', True):
+        ms_item_off = rom_offset(ITEM_TABLE_ADDR) + MASTER_SEAL_ITEM_ID * ITEM_DATA_SIZE
+        ms_use_eff = data[ms_item_off + 0x1E]
+        for item_id in PROMOTION_ITEM_IDS:
+            dst_off = rom_offset(ITEM_TABLE_ADDR) + item_id * ITEM_DATA_SIZE
+            data[dst_off + 0x1E] = ms_use_eff
+            total += 1
+        _vprint(f"Set use_eff=0x{ms_use_eff:02X} for {len(PROMOTION_ITEM_IDS)} promotion items")
 
     # Phase 7: Replace promotion items in UD arrays
     if rules.get('replace_distribution', True):
@@ -2109,19 +2154,21 @@ def randomize_promotion_items(rom: ROM, config: dict,
         if replaced:
             _vprint(f"Replaced {replaced} promotion item(s) with Master Seal in unit definitions")
 
-        # Phase 8: Copy MS data to other promo items
-        ms_item_off = rom_offset(ITEM_TABLE_ADDR) + MASTER_SEAL_ITEM_ID * ITEM_DATA_SIZE
-        ms_item_data = data[ms_item_off:ms_item_off + ITEM_DATA_SIZE]
+        # Phase 8: In universal mode, make remaining promotion-item IDs behave
+        # like Master Seals. In vanilla-restriction mode their data stays intact.
+        if rules.get('master_seal_universal', True):
+            ms_item_off = rom_offset(ITEM_TABLE_ADDR) + MASTER_SEAL_ITEM_ID * ITEM_DATA_SIZE
+            ms_item_data = data[ms_item_off:ms_item_off + ITEM_DATA_SIZE]
 
-        for item_id in PROMOTION_ITEM_IDS:
-            dst_off = rom_offset(ITEM_TABLE_ADDR) + item_id * ITEM_DATA_SIZE
-            for byte_idx in range(ITEM_DATA_SIZE):
-                if byte_idx == 6:
-                    continue
-                data[dst_off + byte_idx] = ms_item_data[byte_idx]
-            data[dst_off + 6] = item_id
-            total += 1
-        _vprint(f"Copied Master Seal item data to {len(PROMOTION_ITEM_IDS)} promotion items")
+            for item_id in PROMOTION_ITEM_IDS:
+                dst_off = rom_offset(ITEM_TABLE_ADDR) + item_id * ITEM_DATA_SIZE
+                for byte_idx in range(ITEM_DATA_SIZE):
+                    if byte_idx == 6:
+                        continue
+                    data[dst_off + byte_idx] = ms_item_data[byte_idx]
+                data[dst_off + 6] = item_id
+                total += 1
+            _vprint(f"Copied Master Seal item data to {len(PROMOTION_ITEM_IDS)} promotion items")
 
         # Phase 9: GiveItem replacement
         ev_replaced = 0
@@ -2247,7 +2294,10 @@ def randomize_enemies(rom: ROM, config: dict,
     total = 0
 
     # Phase A: CharacterData.jidDefault
-    enemy_gender_lock = rules.get('gender_lock', False)
+    enemy_gender_lock = rules.get(
+        'gender_lock',
+        config.get('class_randomization', {}).get('gender_lock', False),
+    )
     if rand_classes:
         if tqdm:
             pbar = tqdm(total=len(pid_range), desc="Enemy classes (A)", unit="pid", leave=False)
@@ -3470,13 +3520,12 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
 
     item_rules = config.get('item_randomization', {})
     mode = item_rules.get('mode', 'random')
-    if mode == 'shuffle':
-        shuffled = _shuffle_unit_items(rom, ud_arrays)
-        if shuffled:
-            _vprint(f"Shuffled {shuffled} item(s) across unit definitions")
-    elif item_rules.get('enabled', True):
-        item_patched = randomize_unit_items(rom, config, modified_pids, weapon_pools, ud_arrays)
-        if item_patched:
+    item_patched = _randomize_player_unit_items(
+        rom, config, modified_pids, weapon_pools, ud_arrays)
+    if item_patched:
+        if mode == 'shuffle':
+            _vprint(f"Shuffled {item_patched} item(s) across unit definitions")
+        else:
             _vprint(f"Randomized items for {item_patched} unit definition(s)")
 
     if item_rules.get('randomize_events', False) and mode != 'shuffle':
@@ -3493,6 +3542,13 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
     if chest_count:
         mode_label = config.get('loot_randomization', {}).get('mode', 'random')
         _vprint(f"Randomized {chest_count} chest item(s) ({mode_label} mode)")
+
+    chest_promo_replaced = _replace_promotion_chests(
+        rom, original_data, config.get('promotion_items', {}))
+    if chest_promo_replaced:
+        _vprint(
+            f"Replaced {chest_promo_replaced} original promotion item(s) "
+            "with Master Seals in chests")
 
     ch_fixed = _ensure_chapter_combat_weapons(rom, config, weapon_pools)
     if ch_fixed:

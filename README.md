@@ -108,12 +108,12 @@ All features are controlled by `config.yaml`. Every option has sensible defaults
 
 
 ### Default Settings Quick-Reference
-When running the randomizer with an untouched `config.yaml`, the default profile provides a **fun, balanced gameplay experience** with the following baseline behavior:
+When running the randomizer with the checked-in `config.yaml`, the profile currently:
 
-* **Playable Characters:** Classes are shuffled (unpromoted to unpromoted, promoted to promoted) without duplication. Custom colors/palettes are intelligently mapped to their new classes. A single unit is guaranteed to become a Manakete.
-* **Map Enemies:** Generic enemy classes and inventories are randomized. Movement-aware replacement pools ensure enemies keep access to their starting terrain — non-flying units can also become flyers, but flyers are restricted to flyer replacements so they don't get trapped. Bosses are left vanilla.
-* **Items & Mechanics:** Inventories auto-adjust so randomized units always spawn with weapons they can actually wield. All promotion items are universally mapped to function as **Master Seals** for ease of progression.
-* **Stats & Growths:** Character growths, base stats, weapon values, and event loot locations remain identical to vanilla rules. Chest scanning via Location Events is disabled (entries were false positives).
+* **Playable Characters:** Randomly assigns classes (repeats allowed), keeps the configured Manakete count at zero, and maps/generates palettes.
+* **Map Enemies:** Randomizes generic enemies and includes bosses; movement-aware pools protect terrain access.
+* **Items & Mechanics:** Adjusts inventories, unifies promotion items as universal Master Seals, randomizes weapon stats/effects, and randomizes GiveItem and non-gold chest loot.
+* **Stats & Growths:** Randomizes character/class growths and base stats. See `config.yaml` for the exact values.
 
 ### class_randomization
 
@@ -141,7 +141,7 @@ Soldier (`JID.SOLDIER`) is excluded from player pools by default because it has 
 
 `portrait_palettes: true` (default) when set to `true`, generates a unique palette for each randomized character by mapping their original character portrait colors onto their new class's palette template. Uses color distance to match each template color to the closest color in the character's original portrait palette set, preserving the character's overall color identity. Requires `palette_mapping: true` to be effective. Generated palettes are stored as new entries in the ROM's palette table and don't affect any existing palette data. Set to `false` to disable (characters will use class-default palettes after palette_mapping).
 
-`gender_lock: false` (default) when set to `true`, restricts class randomization so each character only receives classes appropriate to their gender. Gender is inferred from the character's original class before randomization. Classes with male/female variants (e.g., Cavalier/Cavalier_F) are automatically swapped to the correct variant. Gender-exclusive classes (Fighter, Warrior, Berserker, Pirate, Monk, Priest, Thief, Journeyman, Pupil for males; Cleric, Troubadour, Valkyrie, Dancer, Recruit, Pegasus Knight, Falcon Knight for females) are only assigned to characters of that gender. When `manakete_count > 0`, Manakete assignments are limited to female-class characters. Also applies to bosses when `include_bosses: true` under `enemy_randomization`.
+`gender_lock: false` (default) when set to `true`, restricts player class randomization so each character only receives classes appropriate to their gender. Gender is inferred from the character's original class before randomization. Classes with male/female variants are automatically swapped to the matching variant. When `manakete_count > 0`, Manakete assignments are limited to female-class characters. This setting also supplies the default for boss gender-locking; `enemy_randomization.gender_lock` can explicitly override it.
 
 ### recruitment_randomization
 
@@ -181,9 +181,9 @@ Controls how fast units gain stats per level-up. You can set modes for **charact
 
 ```yaml
 growth_randomization:
-  character: random       # false | shuffle | random | pool
+  character: random       # false | shuffle | random | random_buff | pool | <number>
   class: random           # false | shuffle | random | random_buff | pool | <number>
-  class_buff_range: 0.5   # range for random_buff mode (e.g. 0.3 = stats scaled by 1.0–1.3)
+  class_buff_range: 0.5   # random_buff scales by 1.0 to 1.0 + range
   min: 0                  # clamp floor
   max: 100                # clamp ceiling
   mean: null              # gaussian center (null = original value)
@@ -198,8 +198,8 @@ growth_randomization:
 | `shuffle` | ✅ | ✅ | Permute the 7 growth values within each unit/class |
 | `random` | ✅ | ✅ | Gaussian with optional mean/stddev |
 | `pool` | ✅ | ✅ | Distribute `pool_total` across stats randomly |
-| `<number>` | — | ✅ | Scale all growths by factor (e.g. `1.3` = +30%) |
-| `random_buff` | — | ✅ | Each growth × `1.0 + random(0, class_buff_range)` |
+| `<number>` | ✅ | ✅ | Scale all growths by factor (e.g. `1.3` = +30%) |
+| `random_buff` | ✅ | ✅ | Each growth × `1.0 + random(0, class_buff_range)` |
 
 Class growths affect all instances of each class (JIDs 1–127, including monsters). Since playable characters also belong to classes, class growth changes affect both player and enemy units using that class.
 
@@ -268,6 +268,7 @@ item_randomization:
 
 - **`mode: random`**: picks a random usable weapon for each slot. Existing weapons are kept only if the class+rank supports them.
 - **`mode: shuffle`**: permutes all weapons across unit definitions without changing the pool.
+- `enabled: false` disables both inventory modes; `randomize_events` remains an independent setting.
 - Manaketes always get `[Dragonstone, Vulnerary, Vulnerary, empty]`.
 
 **Note on `randomize_events` + `loot_randomization`:** These are independent features that both affect GiveItem events. `randomize_events` replaces weapon-type items in GiveItem events using weapon pools (weapons only). `loot_randomization` replaces *all* items in GiveItem events using the full item pool (weapons, stat boosters, keys, etc.) and also covers chest items. If both are enabled, GiveItem events are patched twice — first by `randomize_events` (weapons only), then by `loot_randomization` (full pool overwriting the previous result). For most use cases, enabling `loot_randomization` alone is sufficient; `randomize_events` is useful when you want weapon-specific randomization of events without touching chests or non-weapon items.
@@ -358,7 +359,7 @@ promotion_items:
   replace_distribution: true       # replace chests/drops/events with Master Seal (0x88)
 ```
 
-When enabled, every promotion item (Heaven Seal, Ocean Seal, etc.) behaves like a Master Seal — any unpromoted class can use it and the game's internal class-eligibility tables are patched. Disable `replace_distribution` to keep the original promo item types in chests and drops.
+When enabled with `master_seal_universal: true`, every promotion item behaves like a universal Master Seal and the class-eligibility tables are patched. Set `master_seal_universal: false` to preserve vanilla item effects and class restrictions. `replace_distribution` controls whether promotion items found in unit inventories, GiveItem events, and chests are changed to Master Seals. Chest replacements are applied after loot randomization, so promotion chests remain Master Seals when both options are enabled.
 
 ### loot_randomization
 

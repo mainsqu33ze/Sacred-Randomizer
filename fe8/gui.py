@@ -3,13 +3,26 @@ from tkinter import ttk, filedialog, messagebox
 import yaml
 import traceback
 import os
+import copy
 from fe8.fe8rom import JID, PID
 from fe8.randomizer import STANDARD_JIDS, ENEMY_EXCLUDED_JIDS, TRAINEE_JIDS, PLAYABLE_PLAYABLE_PIDS
+
+
+def _merge_config(base: dict, updates: dict) -> dict:
+    """Merge GUI-edited values while retaining YAML-only/unknown settings."""
+    merged = copy.deepcopy(base)
+    for key, value in updates.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_config(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
 
 
 class FE8RandomizerGUI(tk.Tk):
     def __init__(self):
         super().__init__()
+        self._loaded_config = {}
         self.title("FE8 Sacred Stones Randomizer")
         self.geometry("800x700")
         self.minsize(700, 600)
@@ -711,7 +724,7 @@ class FE8RandomizerGUI(tk.Tk):
             except ValueError:
                 bs_val = False
 
-        return {
+        ui_config = {
             "seed": int(self.seed.get()) if self.seed.get().isdigit() else 0,
             "class_randomization": {
                 "mode": self.class_mode.get(),
@@ -841,6 +854,7 @@ class FE8RandomizerGUI(tk.Tk):
                 },
             },
         }
+        return _merge_config(self._loaded_config, ui_config)
 
     # ------------------------------------------------------------------
     # File operations
@@ -1036,6 +1050,7 @@ class FE8RandomizerGUI(tk.Tk):
             self.boss_buff_range.set(bg.get("buff_range", 0.3))
             self.boss_max_ranks.set(bb.get("max_weapon_ranks", True))
 
+            self._loaded_config = copy.deepcopy(d)
             messagebox.showinfo("Loaded", f"Loaded config from {os.path.basename(p)}")
         except Exception as e:
             messagebox.showerror("Error", f"Failed to load config:\n{e}")
