@@ -8,7 +8,7 @@
 # Override the seed on the command line:
 #   sacred-randomizer ROM.GBA -c config.yaml --seed 12345
 
-seed: 1  # 0 = random (uses system time); also overridable via --seed
+seed: 1  # Set to null for a non-reproducible seed; overridable via --seed
 
 # ---------------------------------------------------------------------------
 # CLASSES
@@ -73,8 +73,8 @@ base_stat_randomization:
   cross_tier_scramble: false # when class=shuffle: allow swapping across promoted/unpromoted/trainee tiers
   mean: null                 # Mean for 'random' mode (null = use original stat value)
   stddev: 3                  # Standard deviation for 'random' mode
-  con:                       # Separate Con randomization; false = preserve Con in ALL modes
-    enabled: false             # false = never modify Con (scale, shuffle, random all skip it)
+  con:                       # Separate Con randomization controls
+    enabled: false             # false = preserve Con in ALL modes
     min: 1                   # Minimum Con for class bases
     player_min: 1            # Minimum Con for player unit bases
     stddev: 3                # Standard deviation for Con (separate from global stddev)
@@ -188,7 +188,6 @@ loot_randomization:
 # ---------------------------------------------------------------------------
 # Lets you specify exactly which units appear in which recruitment slots,
 # optionally overriding their class. Independent of recruitment randomization.
-# trainee_units fully replaces the hardcoded Ross/Amelia/Ewan (max 3).
 player_units_override:
   enabled: false
   include_overridden_in_recruitment: false  # when true, overridden PIDs can also be shuffled
@@ -196,4 +195,3 @@ player_units_override:
     # - original: Eirika
     #   replacement: Seth
     #   class: Paladin
-  trainee_units: []

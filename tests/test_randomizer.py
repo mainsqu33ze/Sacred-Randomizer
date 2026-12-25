@@ -53,7 +53,11 @@ from fe8.randomizer import (
     _parse_omit_classes,
     _randomize_stat,
     _randomize_player_unit_items,
+    _remap_trainee_table,
     _replace_promotion_chests,
+    TRAINEE_PROMO_TABLE_ADDR,
+    TRAINEE_PROMO_ENTRY_SIZE,
+    TRAINEE_PROMO_COUNT,
     parse_player_units_override,
     randomize_growths,
     randomize_promotion_items,
@@ -67,6 +71,7 @@ from fe8.randomizer import (
 )
 from fe8.validation import validate_randomized_rom, validate_rom_data
 from fe8 import randomizer as randomizer_module
+from fe8.config_validation import validate_config
 
 
 # ---------------------------------------------------------------------------
@@ -527,6 +532,120 @@ class TestDisabledInventoryShuffle:
             randomizer_module._shuffle_unit_items = original_shuffle
 
 
+class TestConfigValidation:
+    def test_checked_in_config_is_valid(self):
+        import yaml
+
+        with open("config.yaml", encoding="utf-8") as source:
+            validate_config(yaml.safe_load(source))
+
+    def test_valid_edge_options_remain_supported(self):
+        validate_config({
+            "class_randomization": {"manakete_count": 34},
+            "weapon_effects": {"poison": False, "brave": True, "reaver": False},
+            "base_stat_randomization": {"con": False},
+            "player_units_override": {"trainee_units": []},
+        })
+        assert _get_con_rules({"con": False}, "random")[0] is False
+
+    def test_rejects_bad_values_with_field_path(self):
+        cases = [
+            ({"growth_randomization": {"character": "shufflee"}}, "growth_randomization.character"),
+            ({"loot_randomization": {"mode": None}}, "loot_randomization.mode"),
+            ({"item_randomization": {"enabled": "false"}}, "item_randomization.enabled"),
+            ({"weapon_randomization": {"min_hit": 130, "max_hit": 100}}, "weapon_randomization.min_hit"),
+            ({"class_randomization": {"manakete_count": -1}}, "class_randomization.manakete_count"),
+            ({"enemy_randomization": {"weapon_upgrade_chance": 101}}, "enemy_randomization.weapon_upgrade_chance"),
+            ({"growth_randomization": {"min": 80, "max": 20}}, "growth_randomization.min"),
+            ({"player_units_override": {"trainee_units": ["Ross"]}}, "player_units_override.trainee_units"),
+            ({
+                "player_units_override": {
+                    "replacements": [
+                        {"original": "Eirika", "replacement": "Seth", "class": "Journeyman"},
+                        {"original": "Franz", "replacement": "Colm", "class": "Pupil"},
+                        {"original": "Gilliam", "replacement": "Neimi", "class": "Recruit"},
+                        {"original": "Moulder", "replacement": "Garcia", "class": "Journeyman"},
+                    ],
+                },
+            }, "at most 3 playable units"),
+            ({"growth_randomization": {"class": float("inf")}}, "growth_randomization.class"),
+        ]
+        for config, expected_path in cases:
+            try:
+                validate_config(config)
+            except ValueError as exc:
+                assert expected_path in str(exc)
+            else:
+                raise AssertionError(f"invalid config accepted: {expected_path}")
+
+    def test_validation_happens_before_rom_is_opened(self):
+        try:
+            randomizer_module.apply_config(
+                "does-not-exist.gba",
+                {"growth_randomization": {"character": "unsupported"}},
+            )
+        except ValueError as exc:
+            assert "growth_randomization.character" in str(exc)
+        else:
+            raise AssertionError("invalid configuration was not rejected before ROM loading")
+
+
+class TestTraineePromotionRemapping:
+    def test_promotion_table_tracks_units_randomized_into_trainee_classes(self):
+        rom = ROM.__new__(ROM)
+        rom.data = bytearray(16 * 1024 * 1024)
+        char_table = CHARACTER_TABLE_ADDR - ROM_BASE
+
+        # None of the vanilla trainee PIDs remain trainees in this synthetic seed.
+        for pid in (PID.ROSS, PID.AMELIA, PID.EWAN):
+            rom.data[char_table + (pid - 1) * PINFO_SIZE + 5] = JID.CAVALIER.value
+
+        # Three different playable units were randomized to trainee classes.
+        randomized_trainees = sorted(PLAYABLE_PLAYABLE_PIDS - {
+            PID.ROSS, PID.AMELIA, PID.EWAN,
+        })[:TRAINEE_PROMO_COUNT]
+        trainee_classes = [JID.JOURNEYMAN, JID.PUPIL, JID.RECRUIT]
+        for pid, jid in zip(randomized_trainees, trainee_classes):
+            rom.data[char_table + (pid - 1) * PINFO_SIZE + 5] = jid.value
+
+        promo_table = TRAINEE_PROMO_TABLE_ADDR - ROM_BASE
+        for index, old_pid in enumerate((PID.ROSS, PID.AMELIA, PID.EWAN)):
+            rom.data[promo_table + index * TRAINEE_PROMO_ENTRY_SIZE:
+                     promo_table + (index + 1) * TRAINEE_PROMO_ENTRY_SIZE] = bytes(
+                         [old_pid, 10, JID.JOURNEYMAN.value, 0])
+
+        assert _remap_trainee_table(rom) == TRAINEE_PROMO_COUNT
+
+        entries = [
+            list(rom.data[promo_table + i * TRAINEE_PROMO_ENTRY_SIZE:
+                          promo_table + (i + 1) * TRAINEE_PROMO_ENTRY_SIZE])
+            for i in range(TRAINEE_PROMO_COUNT)
+        ]
+        assert [entry[0] for entry in entries] == randomized_trainees
+        assert [entry[2] for entry in entries] == [jid.value for jid in trainee_classes]
+        assert all(entry[1] == 10 and entry[3] == 0 for entry in entries)
+
+    def test_rejects_more_playable_trainees_than_fe8_event_supports(self):
+        rom = ROM.__new__(ROM)
+        rom.data = bytearray(16 * 1024 * 1024)
+        char_table = CHARACTER_TABLE_ADDR - ROM_BASE
+        trainee_pids = sorted(PLAYABLE_PLAYABLE_PIDS - {
+            PID.ROSS, PID.AMELIA, PID.EWAN,
+        })[:TRAINEE_PROMO_COUNT + 1]
+
+        for pid in (PID.ROSS, PID.AMELIA, PID.EWAN):
+            rom.data[char_table + (pid - 1) * PINFO_SIZE + 5] = JID.CAVALIER.value
+        for pid in trainee_pids:
+            rom.data[char_table + (pid - 1) * PINFO_SIZE + 5] = JID.JOURNEYMAN.value
+
+        try:
+            _remap_trainee_table(rom)
+        except ValueError as exc:
+            assert "supports at most 3" in str(exc)
+        else:
+            raise AssertionError("four trainee-class units should exceed FE8's table capacity")
+
+
 class TestGuiConfigMerge:
     def test_merge_preserves_yaml_only_nested_settings(self):
         from fe8.gui import _merge_config
@@ -552,6 +671,15 @@ class TestGuiConfigMerge:
         assert merged["enemy_randomization"]["gender_lock"] is True
         assert merged["enemy_randomization"]["boss_buffs"]["growths"]["mean"] == 42
         assert merged["enemy_randomization"]["include_bosses"] is True
+
+    def test_seed_field_rejects_bad_input_instead_of_coercing_to_zero(self):
+        from fe8.gui import _parse_seed_text
+
+        assert _parse_seed_text("123") == 123
+        assert _parse_seed_text("-17") == -17
+        assert _parse_seed_text(" ") is None
+        with pytest.raises(ValueError):
+            _parse_seed_text("not-a-seed")
 
 
 class TestPromotionDistribution:

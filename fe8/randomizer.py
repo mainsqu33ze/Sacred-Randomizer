@@ -2,6 +2,7 @@ import random
 import struct
 from typing import Any, Dict, List, Set, Tuple, Optional
 
+from .config_validation import validate_config
 from .fe8rom import (
     ROM, CharacterData, ClassData, ItemData, PID, JID,
     CHARACTER_COUNT, CLASS_COUNT, UNIT_DEF_SIZE, ITEM_DATA_SIZE,
@@ -375,6 +376,8 @@ def _split_characters_by_tier(rom: ROM) -> Tuple[List[int], List[int]]:
 def _get_con_rules(rules: dict, class_enabled) -> Tuple[bool, int, int, int]:
     if 'con' in rules:
         c = rules['con']
+        if c is False:
+            return (False, 1, 1, rules.get('stddev', 3))
         return (c.get('enabled', True),
                 c.get('min', 1),
                 c.get('player_min', 1),
@@ -698,7 +701,12 @@ def _remap_trainee_table(rom: ROM) -> int:
         cd = CharacterData(rom, pid)
         if cd.jidDefault in TRAINEE_JIDS:
             trainee_pids.append(pid)
-    trainee_pids = trainee_pids[:TRAINEE_PROMO_COUNT]
+    if len(trainee_pids) > TRAINEE_PROMO_COUNT:
+        raise ValueError(
+            f"{len(trainee_pids)} playable units have trainee classes, but FE8's "
+            f"promotion-choice table supports at most {TRAINEE_PROMO_COUNT}. "
+            "Reduce trainee class assignments and try again."
+        )
     patched = 0
     for i in range(TRAINEE_PROMO_COUNT):
         entry_off = off + i * TRAINEE_PROMO_ENTRY_SIZE
@@ -3380,6 +3388,9 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
     global _VERBOSE
     _VERBOSE = verbose
 
+    validate_config(config)
+    puo_result = parse_player_units_override(config)
+
     if seed is not None:
         random.seed(seed)
     elif 'seed' in config:
@@ -3409,7 +3420,6 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
     preserve_tier = recruit_rules.get('preserve_tier', True)
     keep_slot_bases = recruit_rules.get('keep_slot_bases', True)
 
-    puo_result = parse_player_units_override(config)
     puo_enabled = puo_result['enabled']
     replacement_map = puo_result['replacement_map']
     class_overrides = puo_result['class_overrides']

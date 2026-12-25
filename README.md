@@ -88,6 +88,9 @@ For full control, use the CLI with a `config.yaml`.
 ## Configuration
 
 All features are controlled by `config.yaml`. Every option has sensible defaults — start with the provided `config.yaml` and tweak what you like.
+The randomizer validates recognized settings before opening or modifying the ROM;
+unsupported modes, wrong value types, and out-of-range values are reported with
+the configuration field path.
 
 ### Features at a glance
 
@@ -97,7 +100,7 @@ All features are controlled by `config.yaml`. Every option has sensible defaults
 | `recruitment_randomization` | Shuffles which character is recruited in each story slot |
 | `growth_randomization` | Randomizes stat growth rates (character & class) |
 | `base_stat_randomization` | Randomizes or swaps base stats |
-| `promo_gain_sync` | Syncs promotion stat bonuses between male/female class pairs |
+| `promo_gain_sync` | Keeps promotion bonuses equal across paired male/female classes |
 | `item_randomization` | Updates inventories to match new classes |
 | `weapon_randomization` | Randomizes weapon stats (MT/HIT/WT/CRT) |
 | `weapon_effects` | Adds special effects (poison, nosferatu, etc.) |
@@ -135,7 +138,7 @@ class_randomization:
 
 Soldier (`JID.SOLDIER`) is excluded from player pools by default because it has no promotion path (`jidPromotion=0`). Set `include_soldier: true` to allow it. Soldier classes can still appear on generic enemies regardless.
 
-`include_trainees: true` (default) restricts Ross (PID 7), Amelia (PID 18), and Ewan (PID 24) to trainee classes (Journeyman, Pupil, Recruit) and prevents other characters from receiving trainee classes. Set to `false` to remove this restriction — any character can become a trainee and trainee PIDs can receive any class. This is useful for specialized runs (e.g., "only sword classes") where you want the full class pool available for every character. When disabled, the trainee promotion table is automatically zeroed out since those PIDs no longer follow the trainee promotion path.
+`include_trainees: true` (default) restricts Ross (PID 7), Amelia (PID 18), and Ewan (PID 24) to trainee classes (Journeyman, Pupil, Recruit) and prevents other characters from receiving trainee classes. Set to `false` to remove this restriction — any character can become a trainee and trainee PIDs can receive any class. This is useful for specialized runs (e.g., "only sword classes") where you want the full class pool available for every character. The trainee promotion table is rebuilt from the playable PIDs that actually have trainee classes after randomization, so the level-10 promotion choice follows a unit even when its class assignment or PID changed.
 
 `palette_mapping: true` (default) automatically updates the Palette Class Table so randomized characters keep their custom color schemes. When Eirika becomes a Cavalier, she'll still have her pink palette instead of the generic Cavalier blue. Characters without a custom palette entry (Eirika, Ephraim) will borrow one from another character whose palette table matches their new class — e.g., Eirika randomized to Pegasus Knight borrows Vanessa's palette. Set to `false` to disable (characters will use generic class palettes).
 
@@ -167,7 +170,7 @@ When enabled, the 33 playable CharacterData blocks (PIDs 1–34, excluding unuse
 
 **Palette lockstep:** PaletteClassTable and PaletteIndexTable entries (7 bytes each per PID) are swapped alongside the CharacterData so each character's custom palette colours follow their portrait and data to the new PID slot.
 
-**Trainee promotion table:** After a recruitment shuffle, the 3-entry trainee table at `0x08207044` (Ross, Amelia, Ewan) is remapped to whichever PID slots now hold trainee classes. Entries for PIDs that no longer have a trainee class are zeroed out.
+**Trainee promotion table:** After class randomization, recruitment shuffling, and player class overrides, the game’s three-entry table at `0x08207044` is rebuilt from the playable PIDs currently assigned a trainee class. This preserves the level-10 promotion-choice event for randomized trainees; unused entries are cleared. FE8 supports at most three playable trainee-class units. The randomizer rejects configurations or results that exceed this limit rather than silently leaving some units without the promotion event.
 
 **Unconditional guarantees (always active regardless of settings):**
 - **PID 1 (Eirika), PID 15 (Ephraim):** These are the main lords — game over if either falls in battle. They are **not** restricted to lord classes and can be assigned any class after the swap.
