@@ -226,9 +226,25 @@ _CLASS_ATTRS = struct.Struct('<I')      # class attributes
 _CLASS_MOVE_PTRS = struct.Struct('<IIIII')  # move table ptrs
 _CLASS_TAIL = struct.Struct('<III')     # terrain lookups + _pU50
 
+MIN_ROM_SIZE = 16 * 1024 * 1024
+MAX_ROM_SIZE = 32 * 1024 * 1024
+
 
 def rom_offset(gba_addr: int) -> int:
     return gba_addr - ROM_BASE
+
+
+def gba_pointer_offset(data: bytearray, gba_addr: int, size: int = 1,
+                       alignment: int = 4) -> Optional[int]:
+    """Return a checked file offset for a GBA ROM pointer, or None if invalid."""
+    if not isinstance(gba_addr, int) or gba_addr < ROM_BASE:
+        return None
+    if alignment > 1 and gba_addr % alignment:
+        return None
+    offset = gba_addr - ROM_BASE
+    if size < 0 or offset + size > len(data):
+        return None
+    return offset
 
 
 class ROM:
@@ -241,9 +257,17 @@ class ROM:
         self.verify()
 
     def verify(self) -> None:
-        assert len(self.data) > 0x100, "File too small"
+        if len(self.data) < MIN_ROM_SIZE:
+            raise ValueError(
+                f"ROM is too small for FE8U randomization "
+                f"({len(self.data):,} bytes; expected at least {MIN_ROM_SIZE:,})")
+        if len(self.data) > MAX_ROM_SIZE:
+            raise ValueError(
+                f"ROM is too large for GBA address space "
+                f"({len(self.data):,} bytes; maximum {MAX_ROM_SIZE:,})")
         code = self.data[0xAC:0xB0].decode('ascii', errors='replace')
-        assert code == 'BE8E', f"Not an FE8U ROM (got code {code})"
+        if code != 'BE8E':
+            raise ValueError(f"Not an FE8U ROM (got code {code})")
 
     def read(self, offset: int, size: int) -> bytes:
         return self.data[offset:offset+size]
@@ -271,7 +295,8 @@ class ROM:
 
     def fix_checksum(self) -> None:
         s = sum(self.data[0xA0:0xBD]) & 0xFF
-        self.data[0xBD] = (0x100 - s) & 0xFF
+        # GBA header complement check includes the fixed 0x19 byte.
+        self.data[0xBD] = (0xE7 - s) & 0xFF
 
     def save(self, path: str = None) -> None:
         self.fix_checksum()
@@ -735,12 +760,14 @@ _GBA_ROM_16MB = 16 * 1024 * 1024   # 16 MB — GBA ROM address space boundary
 # Running write pointer for palette data written into free space within the
 # original 16 MB ROM.  Initialized lazily on first use.
 _palette_write_ptr = None
+_palette_write_rom = None
 
 
 def reset_palette_write_ptr():
     """Reset the palette write pointer.  Call at the start of each run."""
-    global _palette_write_ptr
+    global _palette_write_ptr, _palette_write_rom
     _palette_write_ptr = None
+    _palette_write_rom = None
 
 
 class _PaletteAllocator:
@@ -749,10 +776,12 @@ class _PaletteAllocator:
     def __init__(self, rom: ROM):
         PAL_REGION_START = 0x00EF8000
         PAL_REGION_END   = 0x00F00000
+        MIN_ROM_DATA = 0x1000  # Never allocate into the GBA header / low vectors.
         MIN_BLOCK = 64
         blocks = []
         block_start = None
-        for i in range(min(len(rom.data), _GBA_ROM_16MB)):
+        scan_end = min(len(rom.data), _GBA_ROM_16MB)
+        for i in range(MIN_ROM_DATA, scan_end):
             b = rom.data[i]
             if b == 0x00:
                 if block_start is None:
@@ -760,18 +789,34 @@ class _PaletteAllocator:
             else:
                 if block_start is not None:
                     size = i - block_start
-                    if size >= MIN_BLOCK and not (PAL_REGION_START <= block_start < PAL_REGION_END):
-                        blocks.append((block_start, size))
+                    self._append_usable_blocks(
+                        blocks, block_start, size, MIN_BLOCK,
+                        PAL_REGION_START, PAL_REGION_END,
+                    )
                     block_start = None
         if block_start is not None:
-            size = len(rom.data) - block_start
-            if size >= MIN_BLOCK and not (PAL_REGION_START <= block_start < PAL_REGION_END):
-                blocks.append((block_start, size))
+            size = scan_end - block_start
+            self._append_usable_blocks(
+                blocks, block_start, size, MIN_BLOCK,
+                PAL_REGION_START, PAL_REGION_END,
+            )
         # Sort largest-first so we use the biggest block first
         blocks.sort(key=lambda x: -x[1])
         self._blocks = blocks
         self._idx = 0    # current block index
         self._pos = 0    # offset within current block
+
+    @staticmethod
+    def _append_usable_blocks(blocks, start, size, min_block, reserved_start, reserved_end):
+        end = start + size
+        if start < reserved_start:
+            before_end = min(end, reserved_start)
+            if before_end - start >= min_block:
+                blocks.append((start, before_end - start))
+        if end > reserved_end:
+            after_start = max(start, reserved_end)
+            if end - after_start >= min_block:
+                blocks.append((after_start, end - after_start))
 
     def alloc(self, nbytes: int) -> int:
         """Return a GBA address for *nbytes* bytes, or -1 if no space."""
@@ -788,28 +833,34 @@ class _PaletteAllocator:
 
 
 _palette_allocator = None
+_palette_allocator_rom = None
 
 
 def get_palette_allocator(rom: ROM):
     """Return (or create) the palette allocator for this ROM."""
-    global _palette_allocator
-    if _palette_allocator is None:
+    global _palette_allocator, _palette_allocator_rom
+    if _palette_allocator is None or _palette_allocator_rom is not rom:
         _palette_allocator = _PaletteAllocator(rom)
+        _palette_allocator_rom = rom
     return _palette_allocator
 
 
 def reset_palette_allocator():
     """Reset the palette allocator.  Call at the start of each run."""
-    global _palette_allocator
+    global _palette_allocator, _palette_allocator_rom
     _palette_allocator = None
+    _palette_allocator_rom = None
 
 
 def write_palette_set(rom: ROM, palette_data: bytearray, name: str = '') -> int:
     """Write a new 5-palette set into free space within the 16 MB ROM
     boundary.  Returns palette ID or -1."""
-    global _palette_write_ptr
+    global _palette_write_ptr, _palette_write_rom
     if len(palette_data) != PALETTE_SET_SIZE:
         return -1
+    if _palette_write_rom is not rom:
+        _palette_write_ptr = None
+        _palette_write_rom = rom
 
     compressed = lz77_compress(palette_data)
     needed = len(compressed)
@@ -819,11 +870,12 @@ def write_palette_set(rom: ROM, palette_data: bytearray, name: str = '') -> int:
     if pid < 0:
         return -1
 
-    # Initialize the write pointer on first use
+    # Initialize the write pointer on first use.
     if _palette_write_ptr is None:
-        _palette_write_ptr = _find_palette_free_space(rom)
-        if _palette_write_ptr < 0:
+        allocated_addr = get_palette_allocator(rom).alloc(aligned)
+        if allocated_addr < ROM_BASE:
             return -1  # no free space available
+        _palette_write_ptr = allocated_addr - ROM_BASE
 
     write_start = _palette_write_ptr
     end = write_start + aligned

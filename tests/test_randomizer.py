@@ -12,6 +12,7 @@ import pytest
 from fe8.fe8rom import (
     JID,
     PID,
+    ROM,
     ROM_BASE,
     color_distance,
     deinterleave_palette,
@@ -21,6 +22,20 @@ from fe8.fe8rom import (
     pal15_to_rgb,
     rgb_to_pal15,
     rom_offset,
+    gba_pointer_offset,
+    CHAPTER_ASSET_TABLE,
+    CHAPTER_DATA_TABLE,
+    CHAPTER_INFO_SIZE,
+    CLASS_COUNT,
+    CLASS_TABLE_ADDR,
+    ITEM_DATA_SIZE,
+    ITEM_TABLE_ADDR,
+    JINFO_SIZE,
+    PALETTE_SET_SIZE,
+    PALETTE_TABLE_ADDR,
+    reset_palette_allocator,
+    reset_palette_write_ptr,
+    write_palette_set,
 )
 from fe8.randomizer import (
     MALE_FEMALE_PAIRS,
@@ -35,10 +50,17 @@ from fe8.randomizer import (
     _get_con_rules,
     _parse_omit_classes,
     _randomize_stat,
+    parse_player_units_override,
+    randomize_growths,
+    _scan_chapter_ud_arrays,
+    _scan_chest_items,
+    _scan_giveitem_events,
+    _encode_weapon_range,
     _scale_stat,
     _swap_gendered_class,
     _union_weapon_types,
 )
+from fe8.validation import validate_randomized_rom, validate_rom_data
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +312,194 @@ class TestRomOffset:
         assert rom_offset(0x08000001) == 1
 
 
+class TestGbaPointerOffset:
+    def test_valid_aligned_pointer(self):
+        data = bytearray(32)
+        assert gba_pointer_offset(data, 0x08000004, 4) == 4
+
+    def test_rejects_unaligned_pointer(self):
+        data = bytearray(32)
+        assert gba_pointer_offset(data, 0x08000005, 4) is None
+
+    def test_rejects_pointer_past_rom_end(self):
+        data = bytearray(32)
+        assert gba_pointer_offset(data, 0x08000020, 1) is None
+
+
+class TestGbaChecksum:
+    def test_fix_checksum_includes_header_constant(self):
+        rom = ROM.__new__(ROM)
+        rom.data = bytearray(0x100)
+        rom.data[0xA0:0xBD] = bytes(range(0x1D))
+        rom.fix_checksum()
+        expected = (0xE7 - (sum(rom.data[0xA0:0xBD]) & 0xFF)) & 0xFF
+        assert rom.data[0xBD] == expected
+
+
+# ---------------------------------------------------------------------------
+# randomizer.py: event scanners and output validation
+# ---------------------------------------------------------------------------
+
+class TestGiveItemScanner:
+    def test_accepts_valid_command_and_rejects_bad_pointers(self):
+        data = bytearray(0xA00000)
+        base = 0x00800100
+
+        def put_command(offset, pointer, item_id):
+            data[offset:offset + 4] = b"\x40\x0A\x00\x00"
+            struct.pack_into("<I", data, offset + 4, pointer)
+            data[offset + 8:offset + 12] = b"\x40\x05\x03\x00"
+            struct.pack_into("<I", data, offset + 12, item_id)
+
+        put_command(base, 0x08591F40, 0x09)
+        put_command(base + 0x40, 0x08591F41, 0x14)  # unaligned
+        put_command(base + 0x80, 0x08FFFFFF, 0x14)  # outside this ROM
+
+        assert _scan_giveitem_events(data, len(data)) == [
+            (base + 12, 0x09, "<I")]
+
+
+class TestChestScanner:
+    def test_validates_full_chest_type_and_bounds(self):
+        data = bytearray(16 * 1024 * 1024)
+        chapter_off = CHAPTER_DATA_TABLE - 0x08000000
+        asset_off = CHAPTER_ASSET_TABLE - 0x08000000
+        data[chapter_off + 0x74] = 1
+        struct.pack_into("<I", data, asset_off + 4, 0x08810000)
+        event_off = 0x00810000
+        struct.pack_into("<I", data, event_off + 8, 0x08811000)
+        location_off = 0x00811000
+
+        struct.pack_into("<IHHBBH", data, location_off, 0x07, 0x15, 0, 4, 5, 0x14)
+        # A low-byte-only 0x07 is not a CHES event.
+        struct.pack_into("<IHHBBH", data, location_off + 12, 0x107, 0x16, 0, 1, 1, 0x14)
+
+        rom = type("_ROMView", (), {})()
+        rom.data = data
+        assert _scan_chest_items(rom) == [(location_off + 4, 0x15, "<H")]
+
+
+class TestChapterScannerBounds:
+    def test_skips_invalid_asset_pointers(self):
+        data = bytearray(16 * 1024 * 1024)
+        chapter_off = CHAPTER_DATA_TABLE - 0x08000000
+        asset_off = CHAPTER_ASSET_TABLE - 0x08000000
+        data[chapter_off + 0x74] = 1
+        struct.pack_into("<I", data, asset_off + 4, 0x0FFFFFFF)
+        assert _scan_chapter_ud_arrays(data, len(data)) == []
+
+
+class TestHeadlessRomValidation:
+    def test_accepts_structurally_valid_empty_fixture(self):
+        data = bytearray(16 * 1024 * 1024)
+        data[0xAC:0xB0] = b"BE8E"
+        data[0xBD] = (0xE7 - (sum(data[0xA0:0xBD]) & 0xFF)) & 0xFF
+        report = validate_rom_data(data)
+        assert report.ok, report.errors
+        assert report.checks["giveitem_events"] == 0
+        assert report.checks["chest_items"] == 0
+
+    def test_reports_invalid_chapter_event_pointer(self):
+        data = bytearray(16 * 1024 * 1024)
+        data[0xAC:0xB0] = b"BE8E"
+        data[0xBD] = (0xE7 - (sum(data[0xA0:0xBD]) & 0xFF)) & 0xFF
+        chapter_off = CHAPTER_DATA_TABLE - 0x08000000
+        asset_off = CHAPTER_ASSET_TABLE - 0x08000000
+        data[chapter_off + 0x74] = 1
+        struct.pack_into("<I", data, asset_off + 4, 0x0FFFFFFF)
+        report = validate_rom_data(data)
+        assert not report.ok
+        assert any("chapter 0 event pointer" in error for error in report.errors)
+
+    def test_allows_item_change_but_detects_event_command_damage(self):
+        original = bytearray(16 * 1024 * 1024)
+        original[0xAC:0xB0] = b"BE8E"
+        original[0xBD] = (0xE7 - (sum(original[0xA0:0xBD]) & 0xFF)) & 0xFF
+        command = 0x00800100
+        original[command:command + 4] = b"\x40\x0A\x00\x00"
+        struct.pack_into("<I", original, command + 4, 0x08591F40)
+        original[command + 8:command + 12] = b"\x40\x05\x03\x00"
+        struct.pack_into("<I", original, command + 12, 0x09)
+
+        randomized = bytearray(original)
+        struct.pack_into("<I", randomized, command + 12, 0x14)
+        report = validate_randomized_rom(original, randomized)
+        assert report.ok, report.errors
+        assert report.checks["preserved_giveitem_locations"] == 1
+
+        damaged = bytearray(randomized)
+        damaged[command + 9] = 0x06
+        report = validate_randomized_rom(original, damaged)
+        assert not report.ok
+        assert any("GiveItem event locations changed" in error
+                   for error in report.errors)
+
+
+class TestWeaponRangeEncoding:
+    def test_encodes_minimum_low_and_maximum_high(self):
+        encoded = _encode_weapon_range(1, 2)
+        assert encoded == 0x21
+        assert encoded & 0x0F == 1
+        assert (encoded >> 4) & 0x0F == 2
+
+    def test_rejects_invalid_range(self):
+        with pytest.raises(ValueError):
+            _encode_weapon_range(2, 1)
+
+
+class TestClassGrowthTableBounds:
+    def test_growth_randomization_does_not_write_past_class_table(self):
+        rom = ROM.__new__(ROM)
+        rom.data = bytearray(16 * 1024 * 1024)
+        item_offset = ITEM_TABLE_ADDR - ROM_BASE
+        sentinel = bytes(range(ITEM_DATA_SIZE))
+        rom.data[item_offset:item_offset + ITEM_DATA_SIZE] = sentinel
+
+        assert ITEM_TABLE_ADDR - CLASS_TABLE_ADDR == (CLASS_COUNT - 1) * JINFO_SIZE
+        randomize_growths(rom, {
+            "growth_randomization": {"class": 1.25},
+        })
+        assert bytes(rom.data[item_offset:item_offset + ITEM_DATA_SIZE]) == sentinel
+
+
+class TestPlayerOverridePairs:
+    def test_reciprocal_entries_are_one_swap(self):
+        parsed = parse_player_units_override({
+            "player_units_override": {
+                "enabled": True,
+                "replacements": [
+                    {"original": "Eirika", "replacement": "Seth"},
+                    {"original": "Seth", "replacement": "Eirika"},
+                ],
+            },
+        })
+        assert parsed["replacement_map"][PID.EIRIKA] == PID.SETH
+        assert parsed["replacement_map"][PID.SETH] == PID.EIRIKA
+
+    def test_rejects_overlapping_distinct_swaps(self):
+        with pytest.raises(ValueError):
+            parse_player_units_override({
+                "player_units_override": {
+                    "enabled": True,
+                    "replacements": [
+                        {"original": "Eirika", "replacement": "Seth"},
+                        {"original": "Seth", "replacement": "Franz"},
+                    ],
+                },
+            })
+
+    def test_rejects_self_replacement(self):
+        with pytest.raises(ValueError):
+            parse_player_units_override({
+                "player_units_override": {
+                    "enabled": True,
+                    "replacements": [
+                        {"original": "Eirika", "replacement": "Eirika"},
+                    ],
+                },
+            })
+
+
 # ---------------------------------------------------------------------------
 # fe8rom.py: LZ77 compression roundtrip
 # ---------------------------------------------------------------------------
@@ -323,6 +533,29 @@ class TestLZ77:
         data = bytearray(b'\xBB' * 200)
         compressed = lz77_compress(data)
         assert len(compressed) < len(data)
+
+
+class TestPaletteSetWriter:
+    def test_writer_allocates_and_stores_palette_data(self):
+        rom = ROM.__new__(ROM)
+        rom.data = bytearray(16 * 1024 * 1024)
+        rom.data[:0x1000] = b"\xFF" * 0x1000
+        palette_data = bytearray((i * 13) & 0xFF for i in range(PALETTE_SET_SIZE))
+        reset_palette_allocator()
+        reset_palette_write_ptr()
+        try:
+            palette_id = write_palette_set(rom, palette_data, "TST")
+            assert palette_id == 1
+
+            table_off = PALETTE_TABLE_ADDR - ROM_BASE + palette_id * 16
+            data_ptr = struct.unpack_from("<I", rom.data, table_off)[0]
+            data_off = data_ptr - ROM_BASE
+            assert data_off >= 0x1000
+            assert data_ptr < ROM_BASE + 0xEF8000
+            assert lz77_decompress(rom.data, data_off) == palette_data
+        finally:
+            reset_palette_allocator()
+            reset_palette_write_ptr()
 
 
 # ---------------------------------------------------------------------------

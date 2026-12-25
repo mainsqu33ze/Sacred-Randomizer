@@ -8,7 +8,7 @@ python fe8_randomizer.py ROM.GBA --dump          # prints default config to stdo
 python fe8_randomizer.py ROM.GBA -s 42           # overrides config seed (--seed or -s)
 python fe8_randomizer.py ROM.GBA -v              # show detailed progress messages
 ```
-Without `-o`, output defaults to `{rom}_randomized.gba`. `--dump` ignores `--seed`. `save()` calls `fix_checksum()` automatically. No test suite — verify manually or run test configs: `incremental_test.yaml` (all features) or `test_config.yaml` (dev baseline). Default output is quiet (only final path printed); pass `-v` / `--verbose` for step-by-step progress.
+Without `-o`, output defaults to `{rom}_randomized.gba`. `--dump` ignores `--seed`. `save()` fixes the GBA header checksum automatically. Run `python -m pytest tests/ -v` for the unit suite, and `python -m fe8.validation output.gba` for a headless output-ROM structure check. Default output is quiet; pass `-v` / `--verbose` for step-by-step progress.
 
 ## Entrypoints & structure
 - `fe8_randomizer.py` — CLI entrypoint (argparse)
@@ -44,7 +44,7 @@ Without `-o`, output defaults to `{rom}_randomized.gba`. `--dump` ignores `--see
 - **Weapon rank**: `_adjust_weapon_ranks()` zeros ranks for weapon types the new class can't wield, uses class `baseWexp` as floor for supported types.
 - **Item pools** (`build_weapon_pools`): filters `stored_id == item_id`, `weapon_type ≤ 7`, `uses > 0`, `range > 0`. Excludes `MONSTER_BLOCKED_ITEM_IDS` (now includes dummy items 0x3D/0x44 and 0xBC–0xCD), `BALLISTA_ITEM_IDS` (Ballista 0x35, Iron Ballista 0x36, Killer Ballista 0x37), and `STORY_EXCLUSIVE_ITEM_IDS` (Rapier 0x09, Reginleif 0x78, Sieglinde 0x85, Siegmund 0x92). Staves (type 4) included with `might == 0`; non-staves need `might > 0`. Ballista also excluded from loot pools and weapon stat/effect randomization — they crash when wielded in normal combat. Set `item_randomization.include_ballista_items: true` to include ballista items in all randomization pools (enemies, events, loot, weapon stats/effects).
 - **Manakete inventory**: replaces all 4 slots with `[Dragonstone(0xAA), Vulnerary(0x6C), Vulnerary(0x6C), 0]`.
-- **Class growth rates** (`growth_randomization.class`): applied to JIDs 1–128 (all classes, including enemies). Modes:
+- **Class growth rates** (`growth_randomization.class`): applied to JIDs 1–127 (all classes, including enemies). JID 128 would overlap the item table. Modes:
   - `<number>` (e.g., `1.3`): scale all growths by factor, clamped to `min`/`max`.
   - `'random_buff'`: each growth multiplied by `1.0 ± random(0, class_buff_range)`, clamped to `min`/`max`.
   - `'random'`: gaussian with optional `mean`/`stddev` (same as character mode).

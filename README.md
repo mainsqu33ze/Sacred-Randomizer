@@ -53,6 +53,20 @@ fe8-randomizer Fire_Emblem_8.GBA --dump > my_config.yaml
 
 A `.txt` report is generated alongside the output ROM with full details of class changes, weapon effects, event item changes, and per-unit growth rate totals.
 
+Every generated ROM is structurally validated before it is written. For a
+headless check of an existing output ROM (no emulator or display required):
+
+```bash
+sacred-randomizer-validate Fire_Emblem_8_randomized.gba
+# or, without installing the console script:
+python -m fe8.validation Fire_Emblem_8_randomized.gba
+```
+
+This checks the FE8U header, ROM bounds, chapter asset pointers, GiveItem/chest
+item fields, and GBA header checksum. It catches malformed structures and
+out-of-range pointers, but cannot prove story progression or rule out gameplay
+softlocks; those still require emulator testing.
+
 **Tip:** Edit `config.yaml` to enable/disable features. Every option has sensible defaults — start with the provided file and tweak what you like. See [Configuration](#configuration) below for all options.
 
 ## GUI
@@ -187,7 +201,7 @@ growth_randomization:
 | `<number>` | — | ✅ | Scale all growths by factor (e.g. `1.3` = +30%) |
 | `random_buff` | — | ✅ | Each growth × `1.0 + random(0, class_buff_range)` |
 
-Class growths affect all instances of each class (JIDs 1–128 including monsters). Since playable characters also belong to classes, class growth changes affect both player and enemy units using that class.
+Class growths affect all instances of each class (JIDs 1–127, including monsters). Since playable characters also belong to classes, class growth changes affect both player and enemy units using that class.
 
 ### base_stat_randomization
 
