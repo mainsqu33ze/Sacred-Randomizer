@@ -24,6 +24,7 @@ dev = [
 
 [project.scripts]
 sacred-randomizer = "fe8.cli:main"
+sacred-randomizer-validate = "fe8.validation:main"
 
 [tool.setuptools.packages.find]
 include = ["fe8*"]

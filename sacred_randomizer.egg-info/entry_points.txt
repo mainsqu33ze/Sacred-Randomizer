@@ -1,0 +1,2 @@
+[console_scripts]
+sacred-randomizer = fe8.cli:main

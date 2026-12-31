@@ -2,6 +2,7 @@ import random
 import struct
 from typing import Any, Dict, List, Set, Tuple, Optional
 
+from .config_validation import validate_config
 from .fe8rom import (
     ROM, CharacterData, ClassData, ItemData, PID, JID,
     CHARACTER_COUNT, CLASS_COUNT, UNIT_DEF_SIZE, ITEM_DATA_SIZE,
@@ -19,6 +20,7 @@ from .fe8rom import (
     write_palette_set, lz77_compress, lz77_compressed_size,
     color_distance, pal15_to_rgb, rgb_to_pal15,
     swap_portrait_entries, _U16, _U32, _EVENT_CMDS_WITH_UD,
+    gba_pointer_offset,
 )
 
 try:
@@ -44,6 +46,7 @@ PLAYABLE_PLAYABLE_PIDS = frozenset({
     PID.TETHYS, PID.MARISA, PID.SALEH, PID.EWAN, PID.LARACHEL,
     PID.DOZLA, PID.RENNAC, PID.DUESSEL, PID.MYRRH, PID.KNOLL,
     PID.JOSHUA, PID.SYRENE, PID.TANA,
+    0x2A,  # Orson (player version — temporary ally, Ch5x)
 })
 
 STANDARD_JIDS = frozenset({
@@ -110,6 +113,10 @@ ENEMY_EXCLUDED_JIDS = frozenset(
 )
 
 BOSS_PIDS = frozenset(set(range(0x40, 0x64)) | {0x28, 0x68, 0x6A, 0x6B, 0x6C, 0x6D})
+
+# PIDs that belong to player-controlled characters even though they fall inside
+# the enemy PID range. These must never be touched by enemy randomization.
+PLAYER_ONLY_PIDS = frozenset({0x2A})  # Orson (player version, Ch16)
 
 FINAL_BOSS_PID = 0xBE
 
@@ -295,6 +302,16 @@ def _adjust_weapon_ranks(cd: CharacterData, new_jid: int, rom: ROM) -> None:
             cd.baseWexp[target] = highest_lost
 
 
+def _union_weapon_types(class_wexps: List[List[int]]) -> Set[int]:
+    """Weapon types that any of the given class base-wexp arrays support."""
+    types = set()
+    for wexp in class_wexps:
+        for i in range(8):
+            if wexp[i] > 0:
+                types.add(i)
+    return types
+
+
 def _parse_omit_classes(config: dict, key: str = 'class_randomization') -> Set[int]:
     omit = set()
     for name in config.get(key, {}).get('omit_classes', []):
@@ -359,6 +376,8 @@ def _split_characters_by_tier(rom: ROM) -> Tuple[List[int], List[int]]:
 def _get_con_rules(rules: dict, class_enabled) -> Tuple[bool, int, int, int]:
     if 'con' in rules:
         c = rules['con']
+        if c is False:
+            return (False, 1, 1, rules.get('stddev', 3))
         return (c.get('enabled', True),
                 c.get('min', 1),
                 c.get('player_min', 1),
@@ -403,11 +422,14 @@ def _pick_weapon_for_type(rom: ROM, weapon_pools: dict, char_ranks: List[int],
 # ---------------------------------------------------------------------------
 
 def _ud_array_at_lenient(data: bytearray, offset: int, rom_size: int) -> int:
+    limit = min(rom_size, len(data))
+    if offset < 0 or offset + UNIT_DEF_SIZE > limit:
+        return 0
     if offset + ROM_BASE >= 0x08A00000:
         return 0
     pos = offset
     entries = 0
-    while pos + UNIT_DEF_SIZE <= rom_size:
+    while pos + UNIT_DEF_SIZE <= limit:
         chunk = data[pos:pos + UNIT_DEF_SIZE]
         if all(b == 0 for b in chunk):
             return entries
@@ -424,18 +446,19 @@ def _ud_array_at_lenient(data: bytearray, offset: int, rom_size: int) -> int:
 
 def _scan_ud_arrays(data: bytearray, rom_size: int) -> List[Tuple[int, int]]:
     results = []
+    hi = min(rom_size, len(data))
     for cmd_lo in _EVENT_CMDS_WITH_UD:
         pattern = bytes([cmd_lo, 0x2C])
         pos = 0
         while True:
             pos = data.find(pattern, pos)
-            if pos == -1 or pos + 8 > rom_size:
+            if pos == -1 or pos + 8 > hi:
                 break
             ptr = _U32.unpack_from(data, pos + 4)[0]
-            if not (0x08000000 <= ptr < ROM_BASE + rom_size and ptr % 4 == 0 and ptr >= 0x08800000):
+            ud_offset = gba_pointer_offset(data, ptr, UNIT_DEF_SIZE)
+            if ud_offset is None or ptr < 0x08800000:
                 pos += 1
                 continue
-            ud_offset = ptr - ROM_BASE
             count = _ud_array_at_lenient(data, ud_offset, rom_size)
             if count > 0:
                 results.append((ud_offset, count))
@@ -447,30 +470,31 @@ def _scan_chapter_ud_arrays(data: bytearray, rom_size: int) -> List[Tuple[int, i
     asset_off = CHAPTER_ASSET_TABLE - ROM_BASE
     seen = set()
     results = []
+    limit = min(rom_size, len(data))
+    chapter_table_off = CHAPTER_DATA_TABLE - ROM_BASE
+    asset_table_size = 0x100 * 4
 
     for ch in range(35):
-        ch_off = (CHAPTER_DATA_TABLE - ROM_BASE) + ch * CHAPTER_INFO_SIZE
-        map_event_data_id = data[ch_off + 0x74]
-        event_data_ptr = _U32.unpack_from(data, asset_off + map_event_data_id * 4)[0]
-        event_data_off = event_data_ptr - ROM_BASE
+        ch_off = chapter_table_off + ch * CHAPTER_INFO_SIZE
+        if ch_off < 0 or ch_off + CHAPTER_INFO_SIZE > limit:
+            continue
+        if asset_off < 0 or asset_off + asset_table_size > limit:
+            break
 
-        gmap_event_id = data[ch_off + 0x75]
-        gmap_ptr = _U32.unpack_from(data, asset_off + gmap_event_id * 4)[0]
-        gmap_off = gmap_ptr - ROM_BASE
-
-        for off in range(0, 0x1000, 4):
-            val = _U32.unpack_from(data, event_data_off + off)[0]
-            if val not in seen:
-                ud_offset = val - ROM_BASE
-                count = _ud_array_at_lenient(data, ud_offset, rom_size)
-                if count > 0:
-                    seen.add(val)
-                    results.append((ud_offset, count))
-
-        for off in range(0, 0x800, 4):
-            val = _U32.unpack_from(data, gmap_off + off)[0]
-            if val not in seen:
-                ud_offset = val - ROM_BASE
+        for id_offset, scan_size in ((0x74, 0x1000), (0x75, 0x800)):
+            asset_id = data[ch_off + id_offset]
+            asset_ptr = _U32.unpack_from(data, asset_off + asset_id * 4)[0]
+            asset_data_off = gba_pointer_offset(data, asset_ptr, 4)
+            if asset_data_off is None:
+                continue
+            available = min(scan_size, limit - asset_data_off)
+            for off in range(0, available - 3, 4):
+                val = _U32.unpack_from(data, asset_data_off + off)[0]
+                if val in seen:
+                    continue
+                ud_offset = gba_pointer_offset(data, val, UNIT_DEF_SIZE)
+                if ud_offset is None or val < 0x08800000:
+                    continue
                 count = _ud_array_at_lenient(data, ud_offset, rom_size)
                 if count > 0:
                     seen.add(val)
@@ -505,19 +529,18 @@ def _scan_sval_s2_arrays(data: bytearray, rom_size: int) -> List[Tuple[int, int]
     gap by locating the ``SVAL s2 <ptr>`` commands that precede the LOAD.
     """
     results: List[Tuple[int, int]] = []
-    lo = rom_offset(0x088B0000)
-    hi = min(rom_offset(0x08A00000), rom_size)
+    lo = min(rom_offset(0x088B0000), len(data), rom_size)
+    hi = min(rom_offset(0x08A00000), len(data), rom_size)
     pos = lo
     while True:
         pos = data.find(_SVAL_S2_HDR, pos, hi)
-        if pos == -1 or pos + 8 > rom_size:
+        if pos == -1 or pos + 8 > hi:
             break
         ptr = _U32.unpack_from(data, pos + 4)[0]
-        if not (0x08000000 <= ptr < ROM_BASE + rom_size
-                and ptr % 4 == 0 and ptr >= 0x08800000):
+        ud_offset = gba_pointer_offset(data, ptr, UNIT_DEF_SIZE)
+        if ud_offset is None or ptr < 0x08800000:
             pos += 1
             continue
-        ud_offset = ptr - ROM_BASE
         count = _ud_array_at_lenient(data, ud_offset, rom_size)
         if count > 0:
             results.append((ud_offset, count))
@@ -527,13 +550,13 @@ def _scan_sval_s2_arrays(data: bytearray, rom_size: int) -> List[Tuple[int, int]
 
 def _scan_giveitem_events(data: bytearray, rom_size: int) -> List[Tuple[int, int, str]]:
     lo = rom_offset(0x08800000)
-    hi = min(rom_offset(0x08A00000), rom_size)
+    hi = min(rom_offset(0x08A00000), rom_size, len(data))
     hdr = b'\x40\x0A\x00\x00'
     pos = lo
     results = []
     while True:
         pos = data.find(hdr, pos, hi)
-        if pos == -1 or pos + 20 > rom_size:
+        if pos == -1 or pos + 20 > hi:
             break
         if pos >= 8 and data[pos-8:pos-6] == b'\x40\x05':
             pos += 1
@@ -541,12 +564,19 @@ def _scan_giveitem_events(data: bytearray, rom_size: int) -> List[Tuple[int, int
         ptr = _U32.unpack_from(data, pos + 4)[0]
         at_8, at_9, at_11 = data[pos + 8], data[pos + 9], data[pos + 11]
         item_id = _U32.unpack_from(data, pos + 12)[0]
-        if (0x08000000 <= ptr <= 0x08FFFFFF and
+        if (gba_pointer_offset(data, ptr, 1) is not None and ptr % 4 == 0 and
             at_8 == 0x40 and at_9 == 0x05 and at_11 == 0x00 and
             0 < item_id < 0xC0):
             results.append((pos + 12, item_id, '<I'))
         pos += 1
     return results
+
+
+def _encode_weapon_range(min_range: int, max_range: int) -> int:
+    """Encode FE item range (minimum in low nibble, maximum in high nibble)."""
+    if not (0 <= min_range <= max_range <= 0x0F):
+        raise ValueError("weapon range must satisfy 0 <= min <= max <= 15")
+    return (max_range << 4) | min_range
 
 
 def _scan_chest_items(rom: ROM) -> List[Tuple[int, int, str]]:
@@ -556,36 +586,41 @@ def _scan_chest_items(rom: ROM) -> List[Tuple[int, int, str]]:
     data = rom.data
     seen = set()
     results = []
+    limit = len(data)
+    asset_off = CHAPTER_ASSET_TABLE - ROM_BASE
+    chapter_table_off = CHAPTER_DATA_TABLE - ROM_BASE
+    if asset_off < 0 or asset_off + 0x100 * 4 > limit:
+        return results
 
     for ch in range(35):
-        ch_off = (CHAPTER_DATA_TABLE - ROM_BASE) + ch * CHAPTER_INFO_SIZE
+        ch_off = chapter_table_off + ch * CHAPTER_INFO_SIZE
+        if ch_off < 0 or ch_off + CHAPTER_INFO_SIZE > limit:
+            continue
         map_event_data_id = data[ch_off + 0x74]
         if map_event_data_id == 0:
             continue
-        event_data_ptr = _U32.unpack_from(data, (CHAPTER_ASSET_TABLE - ROM_BASE) + map_event_data_id * 4)[0]
-        if event_data_ptr == 0:
+        event_data_ptr = _U32.unpack_from(data, asset_off + map_event_data_id * 4)[0]
+        event_data_off = gba_pointer_offset(data, event_data_ptr, 12)
+        if event_data_off is None:
             continue
-        event_data_off = event_data_ptr - ROM_BASE
 
         # Read section[2] = locationBasedEvents
         sec_ptr = _U32.unpack_from(data, event_data_off + 8)[0]
-        if sec_ptr == 0:
-            continue
-        off = sec_ptr - ROM_BASE
-        if off < 0 or off + 12 > len(data):
+        off = gba_pointer_offset(data, sec_ptr, 12)
+        if off is None:
             continue
 
-        entry_idx = 0
-        while off + (entry_idx + 1) * 12 <= len(data):
+        # FE8 location-based event lists are short; cap malformed unterminated
+        # lists so a bad pointer cannot make the scan walk the rest of the ROM.
+        max_entries = min(512, (limit - off) // 12)
+        for entry_idx in range(max_entries):
             entry_off = off + entry_idx * 12
             raw = data[entry_off : entry_off + 12]
             if all(b == 0 for b in raw):
                 break
-            # type-0x07 = EvCheck07_CHES
-            if raw[0] == 0x07:
+            # type-0x07 = EvCheck07_CHES (u32 type field)
+            if _U32.unpack_from(raw, 0)[0] == 0x07:
                 given_item = _U16.unpack_from(raw, 4)[0]
-                x = raw[8]
-                y = raw[9]
                 cmd_id = _U16.unpack_from(raw, 10)[0]
                 # cmdId 0x14 = TILE_COMMAND_CHEST, skip gold (0x77)
                 if cmd_id == 0x14 and 0 < given_item < 0xC0 and given_item != 0x77:
@@ -666,7 +701,12 @@ def _remap_trainee_table(rom: ROM) -> int:
         cd = CharacterData(rom, pid)
         if cd.jidDefault in TRAINEE_JIDS:
             trainee_pids.append(pid)
-    trainee_pids = trainee_pids[:TRAINEE_PROMO_COUNT]
+    if len(trainee_pids) > TRAINEE_PROMO_COUNT:
+        raise ValueError(
+            f"{len(trainee_pids)} playable units have trainee classes, but FE8's "
+            f"promotion-choice table supports at most {TRAINEE_PROMO_COUNT}. "
+            "Reduce trainee class assignments and try again."
+        )
     patched = 0
     for i in range(TRAINEE_PROMO_COUNT):
         entry_off = off + i * TRAINEE_PROMO_ENTRY_SIZE
@@ -698,7 +738,9 @@ def randomize_recruitment_order(rom: ROM, config: dict, preserve_tier: bool = Tr
     if not rules.get('enabled', False):
         return set()
 
-    pids = sorted(PLAYABLE_PLAYABLE_PIDS)
+    # Player-only PIDs (e.g. Orson) never take part in the identity shuffle,
+    # so they always stay in their own slot.
+    pids = sorted(PLAYABLE_PLAYABLE_PIDS - PLAYER_ONLY_PIDS)
     if exclude_pids:
         pids = sorted(set(pids) - set(exclude_pids))
         if len(pids) < 2:
@@ -867,10 +909,34 @@ def parse_player_units_override(config: dict) -> dict:
             if class_jid.value in trainee_jid_values:
                 result['trainee_pids'].add(orig_pid)
 
+    _unique_override_pairs(result['replacement_map'])
     if len(result['trainee_pids']) > 3:
         raise ValueError("Maximum of 3 trainee units allowed in player_units_override.replacements")
 
     return result
+
+
+def _unique_override_pairs(replacement_map: dict) -> List[Tuple[int, int]]:
+    """Return disjoint swap pairs, accepting reciprocal entries as one pair."""
+    pairs = []
+    seen_pairs = set()
+    pid_to_pair = {}
+    for original, replacement in replacement_map.items():
+        if original == replacement:
+            raise ValueError("player_units_override cannot replace a character with itself")
+        pair_key = frozenset((original, replacement))
+        if pair_key in seen_pairs:
+            continue
+        for pid in pair_key:
+            if pid in pid_to_pair:
+                raise ValueError(
+                    "player_units_override replacements must use disjoint character "
+                    f"pairs; PID {pid} appears in multiple swaps")
+        seen_pairs.add(pair_key)
+        pairs.append((original, replacement))
+        for pid in pair_key:
+            pid_to_pair[pid] = pair_key
+    return pairs
 
 
 def apply_player_override(rom: ROM, replacement_map: dict) -> Set[int]:
@@ -889,6 +955,7 @@ def apply_player_override(rom: ROM, replacement_map: dict) -> Set[int]:
     if not replacement_map:
         return set()
 
+    swap_pairs = _unique_override_pairs(replacement_map)
     pids = set(replacement_map.keys()) | set(replacement_map.values())
     modified = set(replacement_map.keys()) | set(replacement_map.values())
 
@@ -898,7 +965,7 @@ def apply_player_override(rom: ROM, replacement_map: dict) -> Set[int]:
         off = char_table_off + (pid - 1) * PINFO_SIZE
         char_data[pid] = bytearray(rom.data[off:off + PINFO_SIZE])
 
-    for orig_pid, repl_pid in replacement_map.items():
+    for orig_pid, repl_pid in swap_pairs:
         dst_off = char_table_off + (orig_pid - 1) * PINFO_SIZE
         src_off = char_table_off + (repl_pid - 1) * PINFO_SIZE
         for j in range(PINFO_SIZE):
@@ -915,7 +982,7 @@ def apply_player_override(rom: ROM, replacement_map: dict) -> Set[int]:
     for pid in pids:
         off = pal_cls_off + (pid - 1) * PALETTE_ENTRY_SIZE
         pal_cls_data[pid] = bytearray(rom.data[off:off + PALETTE_ENTRY_SIZE])
-    for orig_pid, repl_pid in replacement_map.items():
+    for orig_pid, repl_pid in swap_pairs:
         dst_off = pal_cls_off + (orig_pid - 1) * PALETTE_ENTRY_SIZE
         rom.data[dst_off:dst_off + PALETTE_ENTRY_SIZE] = pal_cls_data[repl_pid]
         src_off = pal_cls_off + (repl_pid - 1) * PALETTE_ENTRY_SIZE
@@ -927,14 +994,14 @@ def apply_player_override(rom: ROM, replacement_map: dict) -> Set[int]:
     for pid in pids:
         off = pal_idx_off + (pid - 1) * PALETTE_ENTRY_SIZE
         pal_idx_data[pid] = bytearray(rom.data[off:off + PALETTE_ENTRY_SIZE])
-    for orig_pid, repl_pid in replacement_map.items():
+    for orig_pid, repl_pid in swap_pairs:
         dst_off = pal_idx_off + (orig_pid - 1) * PALETTE_ENTRY_SIZE
         rom.data[dst_off:dst_off + PALETTE_ENTRY_SIZE] = pal_idx_data[repl_pid]
         src_off = pal_idx_off + (repl_pid - 1) * PALETTE_ENTRY_SIZE
         rom.data[src_off:src_off + PALETTE_ENTRY_SIZE] = pal_idx_data[orig_pid]
 
     from .fe8rom import swap_portrait_entries
-    for orig_pid, repl_pid in replacement_map.items():
+    for orig_pid, repl_pid in swap_pairs:
         swap_portrait_entries(rom, orig_pid, repl_pid)
 
     for pid in modified:
@@ -973,7 +1040,8 @@ def apply_class_overrides(rom: ROM, class_overrides: dict) -> Set[int]:
     return modified
 
 
-def _sync_shared_pid_classes(rom: ROM) -> None:
+def _sync_shared_pid_classes(rom: ROM,
+                             ud_offsets: Optional[List[int]] = None) -> None:
     sync_groups = [(42, 0x6D)]
     for src_pid, dst_pid in sync_groups:
         try:
@@ -983,13 +1051,23 @@ def _sync_shared_pid_classes(rom: ROM) -> None:
                 continue
             if cd_src.jidDefault != cd_dst.jidDefault:
                 cd_dst.jidDefault = cd_src.jidDefault
-                jd = ClassData(rom, cd_src.jidDefault)
-                new_ranks = list(cd_dst.baseWexp)
-                for i in range(8):
-                    new_ranks[i] = S_RANK_WEXP if jd.baseWexp[i] > 0 else 0
-                cd_dst.baseWexp = new_ranks
                 cd_dst.write(rom)
                 _vprint(f"Synced PID 0x{dst_pid:02X} class to PID {src_pid} (0x{cd_src.jidDefault:02X})")
+            jd = ClassData(rom, cd_src.jidDefault)
+            new_ranks = [S_RANK_WEXP if jd.baseWexp[i] > 0 else 0 for i in range(8)]
+            if new_ranks != cd_dst.baseWexp:
+                cd_dst.baseWexp = new_ranks
+                cd_dst.write(rom)
+            if ud_offsets:
+                for off in ud_offsets:
+                    arr_pos = off
+                    while arr_pos + UNIT_DEF_SIZE <= len(rom.data):
+                        chunk = rom.data[arr_pos:arr_pos + UNIT_DEF_SIZE]
+                        if all(b == 0 for b in chunk):
+                            break
+                        if chunk[0] == dst_pid:
+                            rom.data[arr_pos + 1] = cd_src.jidDefault
+                        arr_pos += UNIT_DEF_SIZE
         except Exception:
             pass
 
@@ -1231,16 +1309,29 @@ def randomize_growths(rom: ROM, config: dict) -> None:
     stddev = rules.get('stddev', 10)
     pool_total = rules.get('pool_total', None)
 
-    if char_shuffle:
+    if char_shuffle or (
+        isinstance(char_shuffle, (int, float)) and not isinstance(char_shuffle, bool)
+    ):
         for pid in PLAYABLE_PLAYABLE_PIDS:
             cd = CharacterData(rom, pid)
             growths = [cd.growthHP, cd.growthPow, cd.growthSkl,
                        cd.growthSpd, cd.growthDef, cd.growthRes,
                        cd.growthLck]
-            if char_shuffle == 'shuffle':
+            if isinstance(char_shuffle, (int, float)) and not isinstance(char_shuffle, bool):
+                growths = [
+                    _scale_stat(g, float(char_shuffle), min_g, max_g)
+                    for g in growths
+                ]
+            elif char_shuffle == 'shuffle':
                 random.shuffle(growths)
             elif char_shuffle == 'random':
                 growths = [_randomize_stat(g, mean, stddev, min_g, max_g) for g in growths]
+            elif char_shuffle == 'random_buff':
+                buff_range = rules.get('class_buff_range', 0.5)
+                growths = [
+                    _scale_stat(g, 1.0 + random.uniform(0, buff_range), min_g, max_g)
+                    for g in growths
+                ]
             elif char_shuffle == 'pool':
                 base_total = pool_total if pool_total is not None else sum(growths)
                 growths = _distribute_growth_pool(base_total, min_g, max_g)
@@ -1249,9 +1340,13 @@ def randomize_growths(rom: ROM, config: dict) -> None:
              cd.growthLck) = growths
             cd.write(rom)
 
-    if class_shuffle:
+    if class_shuffle or (
+        isinstance(class_shuffle, (int, float)) and not isinstance(class_shuffle, bool)
+    ):
         count = 0
-        for jid in range(1, CLASS_COUNT + 1):
+        # CLASS_COUNT includes the null JID 0 slot. JIDs 1..127 occupy the
+        # class table; JID 128 aliases the first item-data record.
+        for jid in range(1, CLASS_COUNT):
             if _randomize_class_growths(rom, jid, class_shuffle, rules):
                 count += 1
         if count:
@@ -1740,6 +1835,17 @@ def _shuffle_unit_items(rom: ROM, ud_arrays: List[Tuple[int, int]]) -> int:
     return len(items_by_entry)
 
 
+def _randomize_player_unit_items(rom: ROM, config: dict, modified_pids: Set[int],
+                                 weapon_pools: dict,
+                                 ud_arrays: List[Tuple[int, int]]) -> int:
+    rules = config.get('item_randomization', {})
+    if not rules.get('enabled', True):
+        return 0
+    if rules.get('mode', 'random') == 'shuffle':
+        return _shuffle_unit_items(rom, ud_arrays)
+    return randomize_unit_items(rom, config, modified_pids, weapon_pools, ud_arrays)
+
+
 # ---------------------------------------------------------------------------
 # Prf weapon type fix
 # ---------------------------------------------------------------------------
@@ -1903,6 +2009,23 @@ def randomize_chest(rom: ROM, config: dict) -> int:
     return _randomize_chest(rom, chest_items, include_ballista)
 
 
+def _replace_promotion_chests(rom: ROM, original_data: bytearray,
+                              promotion_rules: dict) -> int:
+    """Replace original promotion-item chests after enemy/loot scans complete."""
+    if (not promotion_rules.get('enabled', True)
+            or not promotion_rules.get('replace_distribution', True)):
+        return 0
+
+    original_view = type("_ROMView", (), {})()
+    original_view.data = original_data
+    replaced = 0
+    for write_offset, item_id, pack_fmt in _scan_chest_items(original_view):
+        if item_id in PROMOTION_ITEM_IDS and item_id != MASTER_SEAL_ITEM_ID:
+            struct.pack_into(pack_fmt, rom.data, write_offset, MASTER_SEAL_ITEM_ID)
+            replaced += 1
+    return replaced
+
+
 # ---------------------------------------------------------------------------
 # Promotion items
 # ---------------------------------------------------------------------------
@@ -2010,14 +2133,16 @@ def randomize_promotion_items(rom: ROM, config: dict,
 
         _vprint("Applied Master Seal universal promotion")
 
-    # Phase 6: Force use_eff=0x2D on ALL promotion items
-    ms_item_off = rom_offset(ITEM_TABLE_ADDR) + MASTER_SEAL_ITEM_ID * ITEM_DATA_SIZE
-    ms_use_eff = data[ms_item_off + 0x1E]
-    for item_id in PROMOTION_ITEM_IDS:
-        dst_off = rom_offset(ITEM_TABLE_ADDR) + item_id * ITEM_DATA_SIZE
-        data[dst_off + 0x1E] = ms_use_eff
-        total += 1
-    _vprint(f"Set use_eff=0x{ms_use_eff:02X} for {len(PROMOTION_ITEM_IDS)} promotion items")
+    # Only switch the item effect when universal Master Seal behavior is on.
+    # Otherwise preserve each item's vanilla promotion handler and restrictions.
+    if rules.get('master_seal_universal', True):
+        ms_item_off = rom_offset(ITEM_TABLE_ADDR) + MASTER_SEAL_ITEM_ID * ITEM_DATA_SIZE
+        ms_use_eff = data[ms_item_off + 0x1E]
+        for item_id in PROMOTION_ITEM_IDS:
+            dst_off = rom_offset(ITEM_TABLE_ADDR) + item_id * ITEM_DATA_SIZE
+            data[dst_off + 0x1E] = ms_use_eff
+            total += 1
+        _vprint(f"Set use_eff=0x{ms_use_eff:02X} for {len(PROMOTION_ITEM_IDS)} promotion items")
 
     # Phase 7: Replace promotion items in UD arrays
     if rules.get('replace_distribution', True):
@@ -2037,19 +2162,21 @@ def randomize_promotion_items(rom: ROM, config: dict,
         if replaced:
             _vprint(f"Replaced {replaced} promotion item(s) with Master Seal in unit definitions")
 
-        # Phase 8: Copy MS data to other promo items
-        ms_item_off = rom_offset(ITEM_TABLE_ADDR) + MASTER_SEAL_ITEM_ID * ITEM_DATA_SIZE
-        ms_item_data = data[ms_item_off:ms_item_off + ITEM_DATA_SIZE]
+        # Phase 8: In universal mode, make remaining promotion-item IDs behave
+        # like Master Seals. In vanilla-restriction mode their data stays intact.
+        if rules.get('master_seal_universal', True):
+            ms_item_off = rom_offset(ITEM_TABLE_ADDR) + MASTER_SEAL_ITEM_ID * ITEM_DATA_SIZE
+            ms_item_data = data[ms_item_off:ms_item_off + ITEM_DATA_SIZE]
 
-        for item_id in PROMOTION_ITEM_IDS:
-            dst_off = rom_offset(ITEM_TABLE_ADDR) + item_id * ITEM_DATA_SIZE
-            for byte_idx in range(ITEM_DATA_SIZE):
-                if byte_idx == 6:
-                    continue
-                data[dst_off + byte_idx] = ms_item_data[byte_idx]
-            data[dst_off + 6] = item_id
-            total += 1
-        _vprint(f"Copied Master Seal item data to {len(PROMOTION_ITEM_IDS)} promotion items")
+            for item_id in PROMOTION_ITEM_IDS:
+                dst_off = rom_offset(ITEM_TABLE_ADDR) + item_id * ITEM_DATA_SIZE
+                for byte_idx in range(ITEM_DATA_SIZE):
+                    if byte_idx == 6:
+                        continue
+                    data[dst_off + byte_idx] = ms_item_data[byte_idx]
+                data[dst_off + 6] = item_id
+                total += 1
+            _vprint(f"Copied Master Seal item data to {len(PROMOTION_ITEM_IDS)} promotion items")
 
         # Phase 9: GiveItem replacement
         ev_replaced = 0
@@ -2110,7 +2237,8 @@ def randomize_enemies(rom: ROM, config: dict,
     weapon_upgrade_chance = rules.get('weapon_upgrade_chance', 0)
     omit_jids = _parse_omit_classes(config, 'enemy_randomization')
 
-    pid_range = [p for p in range(35, 256) if p != FINAL_BOSS_PID]
+    pid_range = [p for p in range(35, 256)
+                 if p != FINAL_BOSS_PID and p not in PLAYER_ONLY_PIDS]
     if not include_bosses:
         pid_range = [p for p in pid_range if p not in BOSS_PIDS]
 
@@ -2174,7 +2302,10 @@ def randomize_enemies(rom: ROM, config: dict,
     total = 0
 
     # Phase A: CharacterData.jidDefault
-    enemy_gender_lock = rules.get('gender_lock', False)
+    enemy_gender_lock = rules.get(
+        'gender_lock',
+        config.get('class_randomization', {}).get('gender_lock', False),
+    )
     if rand_classes:
         if tqdm:
             pbar = tqdm(total=len(pid_range), desc="Enemy classes (A)", unit="pid", leave=False)
@@ -2264,26 +2395,10 @@ def randomize_enemies(rom: ROM, config: dict,
                 (cd.baseHP, cd.basePow, cd.baseSkl, cd.baseSpd,
                  cd.baseDef, cd.baseRes, cd.baseLck) = stats
 
-            if boss_max_ranks:
-                jd = ClassData(rom, cd.jidDefault)
-                new_ranks = list(cd.baseWexp)
-                changed = False
-                for i in range(8):
-                    if jd.baseWexp[i] > 0:
-                        if new_ranks[i] < S_RANK_WEXP:
-                            new_ranks[i] = S_RANK_WEXP
-                            changed = True
-                    else:
-                        if new_ranks[i] != 0:
-                            new_ranks[i] = 0
-                            changed = True
-                if changed:
-                    cd.baseWexp = new_ranks
-
             cd.write(rom)
 
     # Phase B + C + D: UD array class overrides, items, and weapon upgrades
-    boss_final_classes = {}
+    boss_ud_classes = {}
     if rand_classes or rand_items or weapon_upgrade_chance > 0:
         include_ballista = config.get('item_randomization', {}).get('include_ballista_items', False)
         if weapon_pools is None and (rand_items or weapon_upgrade_chance > 0):
@@ -2300,7 +2415,7 @@ def randomize_enemies(rom: ROM, config: dict,
                     break
 
                 pid = chunk[0]
-                if pid <= 34 or pid > 255 or pid == FINAL_BOSS_PID:
+                if pid <= 34 or pid > 255 or pid == FINAL_BOSS_PID or pid in PLAYER_ONLY_PIDS:
                     arr_pos += UNIT_DEF_SIZE
                     continue
                 if pid in BOSS_PIDS and not include_bosses:
@@ -2334,8 +2449,8 @@ def randomize_enemies(rom: ROM, config: dict,
 
                 if rand_classes and new_jid != orig_jid:
                     rom.data[arr_pos + 1] = new_jid
-                    if pid in BOSS_PIDS:
-                        boss_final_classes[pid] = new_jid
+                if pid in BOSS_PIDS and new_jid != 0:
+                    boss_ud_classes.setdefault(pid, set()).add(new_jid)
 
                 if rand_items:
                     if not randomize_monster_classes and new_jid in MONSTER_WEAPON_POOLS:
@@ -2404,30 +2519,28 @@ def randomize_enemies(rom: ROM, config: dict,
             if tqdm: pbar.update(1)
         if tqdm: pbar.close()
 
-    # Sync CharacterData for bosses whose UD array class diverged from Phase A.
-    # Phase A and Phase B+C pick classes independently; weapon ranks were set
-    # based on Phase A's pick but the game uses the UD array class in battle.
-    if boss_final_classes and boss_max_ranks:
-        for pid, final_jid in boss_final_classes.items():
+    # Final weapon-rank reconciliation for bosses.
+    # Phase A (CharacterData) and Phase B/C (UD arrays) pick classes
+    # independently, and the game uses the UD array class in battle. Rank every
+    # weapon type a boss can use across all of its appearances to S, and adopt
+    # the UD class when a boss has exactly one distinct battle class.
+    if boss_pids_in_scope and boss_max_ranks:
+        for pid in boss_pids_in_scope:
             cd = CharacterData(rom, pid)
-            if cd.jidDefault == final_jid:
+            if cd.jidDefault == 0:
                 continue
-            cd.jidDefault = final_jid
-            jd = ClassData(rom, final_jid)
-            new_ranks = list(cd.baseWexp)
-            changed = False
-            for i in range(8):
-                if jd.baseWexp[i] > 0:
-                    if new_ranks[i] < S_RANK_WEXP:
-                        new_ranks[i] = S_RANK_WEXP
-                        changed = True
-                else:
-                    if new_ranks[i] != 0:
-                        new_ranks[i] = 0
-                        changed = True
-            if changed:
+            ud_classes = boss_ud_classes.get(pid, set())
+            class_changed = False
+            if len(ud_classes) == 1 and cd.jidDefault not in ud_classes:
+                cd.jidDefault = next(iter(ud_classes))
+                class_changed = True
+            classes = {cd.jidDefault} | set(ud_classes)
+            wexps = [ClassData(rom, jid).baseWexp for jid in classes]
+            new_ranks = [S_RANK_WEXP if i in _union_weapon_types(wexps) else 0
+                         for i in range(8)]
+            if new_ranks != cd.baseWexp or class_changed:
                 cd.baseWexp = new_ranks
-            cd.write(rom)
+                cd.write(rom)
 
     return total
 
@@ -2921,7 +3034,7 @@ def _enforce_pid_tiers(rom: ROM, config: dict) -> Set[int]:
 # ---------------------------------------------------------------------------
 
 def _ensure_chapter_combat_weapons(rom: ROM, config: dict,
-                                    weapon_pools: dict) -> int:
+                                     weapon_pools: dict) -> int:
     combat_types = {0, 1, 2, 3, 5, 6, 7}
     data = rom.data
     asset_off = CHAPTER_ASSET_TABLE - ROM_BASE
@@ -2933,34 +3046,45 @@ def _ensure_chapter_combat_weapons(rom: ROM, config: dict,
 
     targets = {0: {2}, 4: {2, 13}}
     seen_arrays = set()
+    chapter_table_off = CHAPTER_DATA_TABLE - ROM_BASE
+    if asset_off < 0 or asset_off + 0x100 * 4 > len(data):
+        return fixed
 
     for ch, pids in targets.items():
-        ch_off = (CHAPTER_DATA_TABLE - ROM_BASE) + ch * CHAPTER_INFO_SIZE
+        ch_off = chapter_table_off + ch * CHAPTER_INFO_SIZE
+        if ch_off < 0 or ch_off + CHAPTER_INFO_SIZE > len(data):
+            continue
         map_event_data_id = data[ch_off + 0x74]
         event_data_ptr = _U32.unpack_from(data, asset_off + map_event_data_id * 4)[0]
-        event_data_off = event_data_ptr - ROM_BASE
+        event_data_off = gba_pointer_offset(data, event_data_ptr, 4)
 
         gmap_event_id = data[ch_off + 0x75]
         gmap_ptr = _U32.unpack_from(data, asset_off + gmap_event_id * 4)[0]
-        gmap_off = gmap_ptr - ROM_BASE
+        gmap_off = gba_pointer_offset(data, gmap_ptr, 4)
 
-        for off in range(0, 0x400, 4):
-            val = _U32.unpack_from(data, event_data_off + off)[0]
-            if val in seen_arrays:
-                continue
-            ud_offset = val - ROM_BASE
-            if _ud_array_at_lenient(data, ud_offset, len(data)) > 0:
-                seen_arrays.add(val)
-                fixed += _patch_ud_combat_weapons(rom, ud_offset, pids, weapon_pools, combat_types)
+        if event_data_off is not None:
+            scan_size = min(0x400, len(data) - event_data_off)
+            for off in range(0, scan_size - 3, 4):
+                val = _U32.unpack_from(data, event_data_off + off)[0]
+                if val in seen_arrays:
+                    continue
+                ud_offset = gba_pointer_offset(data, val, UNIT_DEF_SIZE)
+                if (ud_offset is not None and val >= 0x08800000 and
+                        _ud_array_at_lenient(data, ud_offset, len(data)) > 0):
+                    seen_arrays.add(val)
+                    fixed += _patch_ud_combat_weapons(rom, ud_offset, pids, weapon_pools, combat_types)
 
-        for off in range(0, 0x200, 4):
-            val = _U32.unpack_from(data, gmap_off + off)[0]
-            if val in seen_arrays:
-                continue
-            ud_offset = val - ROM_BASE
-            if _ud_array_at_lenient(data, ud_offset, len(data)) > 0:
-                seen_arrays.add(val)
-                fixed += _patch_ud_combat_weapons(rom, ud_offset, pids, weapon_pools, combat_types)
+        if gmap_off is not None:
+            scan_size = min(0x200, len(data) - gmap_off)
+            for off in range(0, scan_size - 3, 4):
+                val = _U32.unpack_from(data, gmap_off + off)[0]
+                if val in seen_arrays:
+                    continue
+                ud_offset = gba_pointer_offset(data, val, UNIT_DEF_SIZE)
+                if (ud_offset is not None and val >= 0x08800000 and
+                        _ud_array_at_lenient(data, ud_offset, len(data)) > 0):
+                    seen_arrays.add(val)
+                    fixed += _patch_ud_combat_weapons(rom, ud_offset, pids, weapon_pools, combat_types)
 
     return fixed
 
@@ -2988,6 +3112,9 @@ def _patch_ud_combat_weapons(rom: ROM, ud_offset: int, pids: Set[int],
         for slot_idx in range(4):
             item_id = items[slot_idx]
             if item_id == 0:
+                replace_slots.append(slot_idx)
+                continue
+            if item_id >= 0xC0:
                 replace_slots.append(slot_idx)
                 continue
             idd = ItemData(rom, item_id)
@@ -3048,36 +3175,42 @@ def _build_ud_to_chapters(rom: ROM) -> Dict[int, list]:
     result = {}
     for ch in range(35):
         ch_off = (CHAPTER_DATA_TABLE - ROM_BASE) + ch * CHAPTER_INFO_SIZE
+        if ch_off < 0 or ch_off + CHAPTER_INFO_SIZE > len(data):
+            continue
         map_event_data_id = data[ch_off + 0x74]
         event_data_ptr = _U32.unpack_from(data, asset_off + map_event_data_id * 4)[0]
-        event_data_off = event_data_ptr - ROM_BASE
+        event_data_off = gba_pointer_offset(data, event_data_ptr, 4)
 
         gmap_event_id = data[ch_off + 0x75]
         gmap_ptr = _U32.unpack_from(data, asset_off + gmap_event_id * 4)[0]
-        gmap_off = gmap_ptr - ROM_BASE
+        gmap_off = gba_pointer_offset(data, gmap_ptr, 4)
 
         chapter_name = CHAPTER_NAMES.get(ch, f'Ch{ch}')
         seen = set()
 
-        for off in range(0, 0x1000, 4):
-            val = _U32.unpack_from(data, event_data_off + off)[0]
-            if is_ud_addr(val) and val not in seen:
-                seen.add(val)
-                result.setdefault(val - ROM_BASE, []).append(chapter_name)
+        if event_data_off is not None:
+            scan_size = min(0x1000, len(data) - event_data_off)
+            for off in range(0, scan_size - 3, 4):
+                val = _U32.unpack_from(data, event_data_off + off)[0]
+                if is_ud_addr(val) and val not in seen:
+                    seen.add(val)
+                    result.setdefault(val - ROM_BASE, []).append(chapter_name)
 
-        for off in range(0, 0x1000, 4):
-            val = _U32.unpack_from(data, event_data_off + off)[0]
-            if 0x089E0000 <= val < 0x08A00000 and val in script_to_uds:
-                for ud_addr in script_to_uds[val]:
-                    if is_ud_addr(ud_addr) and ud_addr not in seen:
-                        seen.add(ud_addr)
-                        result.setdefault(ud_addr - ROM_BASE, []).append(chapter_name)
+            for off in range(0, scan_size - 3, 4):
+                val = _U32.unpack_from(data, event_data_off + off)[0]
+                if 0x089E0000 <= val < 0x08A00000 and val in script_to_uds:
+                    for ud_addr in script_to_uds[val]:
+                        if is_ud_addr(ud_addr) and ud_addr not in seen:
+                            seen.add(ud_addr)
+                            result.setdefault(ud_addr - ROM_BASE, []).append(chapter_name)
 
-        for off in range(0, 0x800, 4):
-            val = _U32.unpack_from(data, gmap_off + off)[0]
-            if is_ud_addr(val) and val not in seen:
-                seen.add(val)
-                result.setdefault(val - ROM_BASE, []).append(chapter_name)
+        if gmap_off is not None:
+            scan_size = min(0x800, len(data) - gmap_off)
+            for off in range(0, scan_size - 3, 4):
+                val = _U32.unpack_from(data, gmap_off + off)[0]
+                if is_ud_addr(val) and val not in seen:
+                    seen.add(val)
+                    result.setdefault(val - ROM_BASE, []).append(chapter_name)
 
     return result
 
@@ -3089,9 +3222,11 @@ def _find_chapters_for_gba_addr(rom: ROM, gba_addr: int) -> List[str]:
     ranges = []
     for ch in range(35):
         ch_off = (CHAPTER_DATA_TABLE - ROM_BASE) + ch * CHAPTER_INFO_SIZE
+        if ch_off < 0 or ch_off + CHAPTER_INFO_SIZE > len(data):
+            continue
         map_event_data_id = data[ch_off + 0x74]
         event_data_ptr = _U32.unpack_from(data, asset_off + map_event_data_id * 4)[0]
-        if event_data_ptr == 0:
+        if gba_pointer_offset(data, event_data_ptr, 4) is None:
             continue
         name = CHAPTER_NAMES.get(ch, f'Ch{ch}')
         ranges.append((event_data_ptr, ch, name))
@@ -3253,6 +3388,9 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
     global _VERBOSE
     _VERBOSE = verbose
 
+    validate_config(config)
+    puo_result = parse_player_units_override(config)
+
     if seed is not None:
         random.seed(seed)
     elif 'seed' in config:
@@ -3282,7 +3420,6 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
     preserve_tier = recruit_rules.get('preserve_tier', True)
     keep_slot_bases = recruit_rules.get('keep_slot_bases', True)
 
-    puo_result = parse_player_units_override(config)
     puo_enabled = puo_result['enabled']
     replacement_map = puo_result['replacement_map']
     class_overrides = puo_result['class_overrides']
@@ -3366,7 +3503,11 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
     if enemy_patched:
         _vprint(f"Randomized {enemy_patched} generic enemy unit(s)")
 
-    _sync_shared_pid_classes(rom)
+    _sync_shared_pid_classes(
+        rom,
+        ud_offsets=sorted({off for off, _ in ud_arrays}
+                          | {off for off, _ in ch_ud_arrays}
+                          | {off for off, _ in (sval_s2_arrays or [])}))
 
     class_rules = config.get('class_randomization', {})
     palette_enabled = class_rules.get('palette_mapping', True)
@@ -3376,7 +3517,7 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
         include_bosses = enemy_rules.get('include_bosses', False)
         if enemy_rules.get('enabled', False):
             for pid in range(35, 256):
-                if pid == FINAL_BOSS_PID:
+                if pid == FINAL_BOSS_PID or pid in PLAYER_ONLY_PIDS:
                     continue
                 if not include_bosses and pid in BOSS_PIDS:
                     continue
@@ -3389,13 +3530,12 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
 
     item_rules = config.get('item_randomization', {})
     mode = item_rules.get('mode', 'random')
-    if mode == 'shuffle':
-        shuffled = _shuffle_unit_items(rom, ud_arrays)
-        if shuffled:
-            _vprint(f"Shuffled {shuffled} item(s) across unit definitions")
-    elif item_rules.get('enabled', True):
-        item_patched = randomize_unit_items(rom, config, modified_pids, weapon_pools, ud_arrays)
-        if item_patched:
+    item_patched = _randomize_player_unit_items(
+        rom, config, modified_pids, weapon_pools, ud_arrays)
+    if item_patched:
+        if mode == 'shuffle':
+            _vprint(f"Shuffled {item_patched} item(s) across unit definitions")
+        else:
             _vprint(f"Randomized items for {item_patched} unit definition(s)")
 
     if item_rules.get('randomize_events', False) and mode != 'shuffle':
@@ -3412,6 +3552,13 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
     if chest_count:
         mode_label = config.get('loot_randomization', {}).get('mode', 'random')
         _vprint(f"Randomized {chest_count} chest item(s) ({mode_label} mode)")
+
+    chest_promo_replaced = _replace_promotion_chests(
+        rom, original_data, config.get('promotion_items', {}))
+    if chest_promo_replaced:
+        _vprint(
+            f"Replaced {chest_promo_replaced} original promotion item(s) "
+            "with Master Seals in chests")
 
     ch_fixed = _ensure_chapter_combat_weapons(rom, config, weapon_pools)
     if ch_fixed:
@@ -3436,7 +3583,6 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
                   f"max={best} ({pid_name(best_pid)}), avg={avg:.1f}")
 
     resolved_seed = seed if seed is not None else config.get('seed', None)
-    _write_report(original_data, rom, config, resolved_seed, output_path)
 
     # Restore original support data so each PID slot keeps its original
     # support relationships and affinity regardless of randomization.
@@ -3461,7 +3607,7 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
 # -------------------------------------------------------------------------
     # --- Dynamic Range Adjustment for Story-Exclusive Weapons ---
     # -------------------------------------------------------------------------
-    print("Adjusting exclusive weapon ranges based on randomized weapon types...")
+    _vprint("Adjusting exclusive weapon ranges based on randomized weapon types...")
     
     # Weapon IDs for the personal/sacred weapons
     EXCLUSIVE_WEAPONS = {
@@ -3475,12 +3621,7 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
     TYPE_OFFSET = 0x07
     RANGE_OFFSET = 0x19
 
-    # Resolve base offset for the item table in the ROM
-    # Using 'rom_offset' helper if defined, otherwise falling back to ROM_BASE math
-    try:
-        item_table_base = rom_offset(ITEM_TABLE_ADDR)
-    except NameError:
-        item_table_base = ITEM_TABLE_ADDR - ROM_BASE
+    item_table_base = rom_offset(ITEM_TABLE_ADDR)
 
     for item_id, name in EXCLUSIVE_WEAPONS.items():
         # Calculate the starting ROM address of this item entry
@@ -3508,12 +3649,25 @@ def apply_config(rom_path: str, config: dict, seed: int = None,
             min_rng = 1
             max_rng = 1
 
-        # Encode: Max range in upper nibble, min range in lower nibble
-        encoded_range = (min_rng << 4) | max_rng
+        encoded_range = _encode_weapon_range(min_rng, max_rng)
         
         # Write the dynamic range byte back to the ROM
         rom.write_u8(item_entry_offset + RANGE_OFFSET, encoded_range)
         
-        print(f"  -> {name} (ID: 0x{item_id:02X}) is Type {wpn_type}. Setting range to {min_rng}-{max_rng} (encoded: 0x{encoded_range:02X})")
+        _vprint(f"  -> {name} (ID: 0x{item_id:02X}) is Type {wpn_type}. "
+                f"Setting range to {min_rng}-{max_rng} (encoded: 0x{encoded_range:02X})")
+    rom.fix_checksum()
+    from .validation import validate_randomized_rom
+    validation = validate_randomized_rom(original_data, rom.data)
+    if not validation.ok:
+        details = "\n".join(f"  - {error}" for error in validation.errors)
+        raise RuntimeError(
+            "Randomized ROM failed structural validation; output was not written:\n"
+            + details)
+    _vprint(
+        "Headless checks passed: "
+        f"{validation.checks.get('giveitem_events', 0)} GiveItem events, "
+        f"{validation.checks.get('chest_items', 0)} chest items")
     rom.save(out)
+    _write_report(original_data, rom, config, resolved_seed, out)
     return out

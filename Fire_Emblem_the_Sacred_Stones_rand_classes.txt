@@ -1,0 +1,84 @@
+=== FE8 Randomizer Report ===
+Seed: 42
+
+=== Class Changes ===
+  EIRIKA: EIRIKA_LORD -> TROUBADOUR
+  SETH: PALADIN -> RANGER
+  GILLIAM: ARMOR_KNIGHT -> PIRATE
+  FRANZ: CAVALIER -> MERCENARY
+  MOULDER: PRIEST -> EPHRAIM_LORD
+  VANESSA: PEGASUS_KNIGHT -> TROUBADOUR
+  NEIMI: ARCHER_F -> ARMOR_KNIGHT_F
+  COLM: THIEF -> ARMOR_KNIGHT
+  GARCIA: FIGHTER -> ARCHER
+  INNES: SNIPER -> RANGER
+  LUTE: MAGE_F -> CLERIC
+  NATASHA: CLERIC -> WYVERN_RIDER_F
+  FORDE: CAVALIER -> ARCHER
+  KYLE: CAVALIER -> PIRATE
+  AMELIA: RECRUIT -> JOURNEYMAN
+  ARTUR: MONK -> WYVERN_RIDER
+  GERIK: MERCENARY -> MONK
+  TETHYS: DANCER -> ARCHER_F
+  SALEH: SAGE -> SWORDMASTER
+  EWAN: PUPIL -> JOURNEYMAN
+  LARACHEL: TROUBADOUR -> ARMOR_KNIGHT_F
+  DOZLA: BERSERKER -> HERO
+  RENNAC: ROGUE -> BERSERKER
+  DUESSEL: GREAT_KNIGHT -> JOURNEYMAN_T2
+  MYRRH: MANAKETE_MYRRH -> MERCENARY_F
+  KNOLL: SHAMAN -> MAGE
+  JOSHUA: MYRMIDON -> EPHRAIM_LORD
+  SYRENE: FALCON_KNIGHT -> PUPIL_T2
+  TANA: PEGASUS_KNIGHT -> TROUBADOUR
+
+=== Growth Rate Totals ===
+  EIRIKA      : 350  (HP= 70 Pow= 40 Skl= 60 Spd= 60 Def= 30 Res= 30 Lck= 60)
+  SETH        : 325  (HP= 90 Pow= 50 Skl= 45 Spd= 45 Def= 40 Res= 30 Lck= 25)
+  GILLIAM     : 305  (HP= 90 Pow= 45 Skl= 35 Spd= 30 Def= 55 Res= 20 Lck= 30)
+  FRANZ       : 295  (HP= 80 Pow= 40 Skl= 40 Spd= 50 Def= 25 Res= 20 Lck= 40)
+  MOULDER     : 270  (HP= 70 Pow= 40 Skl= 50 Spd= 40 Def= 25 Res= 25 Lck= 20)
+  VANESSA     : 300  (HP= 50 Pow= 35 Skl= 55 Spd= 60 Def= 20 Res= 30 Lck= 50)
+  ROSS        : 270  (HP= 70 Pow= 50 Skl= 35 Spd= 30 Def= 25 Res= 20 Lck= 40)
+  NEIMI       : 310  (HP= 55 Pow= 45 Skl= 50 Spd= 60 Def= 15 Res= 35 Lck= 50)
+  COLM        : 310  (HP= 75 Pow= 40 Skl= 40 Spd= 65 Def= 25 Res= 20 Lck= 45)
+  GARCIA      : 285  (HP= 80 Pow= 65 Skl= 40 Spd= 20 Def= 25 Res= 15 Lck= 40)
+  INNES       : 290  (HP= 75 Pow= 40 Skl= 40 Spd= 45 Def= 20 Res= 25 Lck= 45)
+  LUTE        : 285  (HP= 45 Pow= 65 Skl= 30 Spd= 45 Def= 15 Res= 40 Lck= 45)
+  NATASHA     : 305  (HP= 50 Pow= 60 Skl= 25 Spd= 40 Def= 15 Res= 55 Lck= 60)
+  CORMAG      : 300  (HP= 85 Pow= 55 Skl= 40 Spd= 45 Def= 25 Res= 15 Lck= 35)
+  EPHRAIM     : 345  (HP= 80 Pow= 55 Skl= 55 Spd= 45 Def= 35 Res= 25 Lck= 50)
+  FORDE       : 300  (HP= 85 Pow= 40 Skl= 50 Spd= 45 Def= 20 Res= 25 Lck= 35)
+  KYLE        : 285  (HP= 90 Pow= 50 Skl= 40 Spd= 40 Def= 25 Res= 20 Lck= 20)
+  AMELIA      : 270  (HP= 60 Pow= 35 Skl= 40 Spd= 40 Def= 30 Res= 15 Lck= 50)
+  ARTUR       : 290  (HP= 55 Pow= 50 Skl= 50 Spd= 40 Def= 15 Res= 55 Lck= 25)
+  GERIK       : 295  (HP= 90 Pow= 45 Skl= 40 Spd= 30 Def= 35 Res= 25 Lck= 30)
+  TETHYS      : 355  (HP= 85 Pow=  5 Skl= 10 Spd= 70 Def= 30 Res= 75 Lck= 80)
+  MARISA      : 310  (HP= 75 Pow= 30 Skl= 55 Spd= 60 Def= 15 Res= 25 Lck= 50)
+  SALEH       : 250  (HP= 50 Pow= 30 Skl= 25 Spd= 40 Def= 30 Res= 35 Lck= 40)
+  EWAN        : 275  (HP= 50 Pow= 45 Skl= 40 Spd= 35 Def= 15 Res= 40 Lck= 50)
+  LARACHEL    : 315  (HP= 45 Pow= 50 Skl= 45 Spd= 45 Def= 15 Res= 50 Lck= 65)
+  DOZLA       : 295  (HP= 85 Pow= 50 Skl= 35 Spd= 40 Def= 30 Res= 25 Lck= 30)
+  RENNAC      : 275  (HP= 65 Pow= 25 Skl= 45 Spd= 60 Def= 25 Res= 30 Lck= 25)
+  DUESSEL     : 305  (HP= 85 Pow= 55 Skl= 40 Spd= 30 Def= 45 Res= 30 Lck= 20)
+  MYRRH       : 580  (HP=130 Pow= 90 Skl= 85 Spd= 65 Def=150 Res= 30 Lck= 30)
+  KNOLL       : 270  (HP= 70 Pow= 50 Skl= 40 Spd= 35 Def= 10 Res= 45 Lck= 20)
+  JOSHUA      : 295  (HP= 80 Pow= 35 Skl= 55 Spd= 55 Def= 20 Res= 20 Lck= 30)
+  SYRENE      : 320  (HP= 70 Pow= 40 Skl= 50 Spd= 60 Def= 20 Res= 50 Lck= 30)
+  TANA        : 320  (HP= 65 Pow= 45 Skl= 40 Spd= 65 Def= 20 Res= 25 Lck= 60)
+  PID42       : 305  (HP= 85 Pow= 55 Skl= 40 Spd= 30 Def= 45 Res= 25 Lck= 25)
+  --- Range: 250 - 580  Avg: 307.5 ---
+
+=== Weapon Effect / Attribute Changes ===
+  (none)
+
+=== GiveItem Event Changes ===
+  [Unknown] Guiding Ring -> Master Seal
+  [Unknown] Orion's Bolt -> Master Seal
+  [Unknown] Lunar Brace -> Master Seal
+  [Unknown] Solar Brace -> Master Seal
+  [Unknown] Knight Crest -> Master Seal
+  [Unknown] Hero Crest -> Master Seal
+
+=== Chest Item Changes ===
+  (none)

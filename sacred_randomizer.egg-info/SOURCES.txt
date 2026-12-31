@@ -1,0 +1,14 @@
+LICENSE
+README.md
+pyproject.toml
+fe8/cli.py
+fe8/fe8rom.py
+fe8/gui.py
+fe8/randomizer.py
+sacred_randomizer.egg-info/PKG-INFO
+sacred_randomizer.egg-info/SOURCES.txt
+sacred_randomizer.egg-info/dependency_links.txt
+sacred_randomizer.egg-info/entry_points.txt
+sacred_randomizer.egg-info/requires.txt
+sacred_randomizer.egg-info/top_level.txt
+tests/test_randomizer.py

@@ -3,13 +3,37 @@ from tkinter import ttk, filedialog, messagebox
 import yaml
 import traceback
 import os
+import copy
 from fe8.fe8rom import JID, PID
 from fe8.randomizer import STANDARD_JIDS, ENEMY_EXCLUDED_JIDS, TRAINEE_JIDS, PLAYABLE_PLAYABLE_PIDS
+
+
+def _merge_config(base: dict, updates: dict) -> dict:
+    """Merge GUI-edited values while retaining YAML-only/unknown settings."""
+    merged = copy.deepcopy(base)
+    for key, value in updates.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_config(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _parse_seed_text(value: str):
+    """Parse the GUI seed field without silently turning bad input into seed 0."""
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise ValueError("Seed must be an integer or blank for a random seed.") from exc
 
 
 class FE8RandomizerGUI(tk.Tk):
     def __init__(self):
         super().__init__()
+        self._loaded_config = {}
         self.title("FE8 Sacred Stones Randomizer")
         self.geometry("800x700")
         self.minsize(700, 600)
@@ -32,35 +56,35 @@ class FE8RandomizerGUI(tk.Tk):
         # Paths & Global
         self.rom_path = tk.StringVar()
         self.output_path = tk.StringVar()
-        self.seed = tk.StringVar(value="42")
+        self.seed = tk.StringVar(value="1")
 
         # Class Settings
-        self.class_mode = tk.StringVar(value="shuffle")
-        self.manakete_count = tk.IntVar(value=1)
+        self.class_mode = tk.StringVar(value="random")
+        self.manakete_count = tk.IntVar(value=0)
         self.include_soldier = tk.BooleanVar(value=False)
         self.include_trainees = tk.BooleanVar(value=True)
         self.palette_mapping = tk.BooleanVar(value=True)
         self.portrait_palettes = tk.BooleanVar(value=True)
-        self.gender_lock = tk.BooleanVar(value=True)
-        self.affinity_randomization = tk.BooleanVar(value=False)
-        self.class_omit = tk.StringVar(value="BARD")
+        self.gender_lock = tk.BooleanVar(value=False)
+        self.affinity_randomization = tk.BooleanVar(value=True)
+        self.class_omit = tk.StringVar(value="")
 
         # Growth Settings
-        self.growth_char = tk.StringVar(value="false")
+        self.growth_char = tk.StringVar(value="random")
         self.growth_char_mult = tk.DoubleVar(value=1.3)
-        self.growth_class = tk.StringVar(value="false")
-        self.growth_class_mult = tk.DoubleVar(value=1.3)
+        self.growth_class = tk.StringVar(value="multiplier")
+        self.growth_class_mult = tk.DoubleVar(value=1.25)
         self.growth_buff_range = tk.DoubleVar(value=0.5)
         self.growth_min = tk.IntVar(value=0)
-        self.growth_max = tk.IntVar(value=100)
+        self.growth_max = tk.IntVar(value=255)
         self.growth_mean = tk.StringVar(value="")
-        self.growth_stddev = tk.IntVar(value=10)
-        self.growth_pool_total = tk.IntVar(value=0)
+        self.growth_stddev = tk.IntVar(value=30)
+        self.growth_pool_total = tk.IntVar(value=315)
 
         # Base Stat Settings
-        self.base_char = tk.StringVar(value="false")
+        self.base_char = tk.StringVar(value="random")
         self.base_char_mult = tk.DoubleVar(value=1.3)
-        self.base_class = tk.StringVar(value="false")
+        self.base_class = tk.StringVar(value="random")
         self.base_class_mult = tk.DoubleVar(value=1.3)
         self.base_preserve = tk.BooleanVar(value=True)
         self.base_shuffle_con_mov = tk.BooleanVar(value=False)
@@ -83,7 +107,7 @@ class FE8RandomizerGUI(tk.Tk):
         self.loot_mode = tk.StringVar(value="random")
 
         # Weapon Settings
-        self.wpn_enabled = tk.BooleanVar(value=False)
+        self.wpn_enabled = tk.BooleanVar(value=True)
         self.wpn_might = tk.BooleanVar(value=True)
         self.wpn_hit = tk.BooleanVar(value=True)
         self.wpn_weight = tk.BooleanVar(value=True)
@@ -104,8 +128,8 @@ class FE8RandomizerGUI(tk.Tk):
         self.wpn_max_crit = tk.IntVar(value=30)
 
         # Weapon Effects Weights
-        self.fx_enabled = tk.BooleanVar(value=False)
-        self.fx_enabled_pct = tk.IntVar(value=15)
+        self.fx_enabled = tk.BooleanVar(value=True)
+        self.fx_enabled_pct = tk.IntVar(value=10)
         self.fx_poison = tk.IntVar(value=2)
         self.fx_nosferatu = tk.IntVar(value=1)
         self.fx_eclipse = tk.IntVar(value=1)
@@ -131,11 +155,11 @@ class FE8RandomizerGUI(tk.Tk):
         self.enemy_rand_items = tk.BooleanVar(value=True)
         self.enemy_rand_monsters = tk.BooleanVar(value=False)
         self.enemy_inc_monsters = tk.BooleanVar(value=False)
-        self.enemy_inc_bosses = tk.BooleanVar(value=False)
+        self.enemy_inc_bosses = tk.BooleanVar(value=True)
         self.enemy_upgrade_chance = tk.IntVar(value=50)
         self.enemy_omit = tk.StringVar()
-        self.boss_growths_mode = tk.StringVar(value="false")
-        self.boss_stats_mode = tk.StringVar(value="false")
+        self.boss_growths_mode = tk.StringVar(value="1.25")
+        self.boss_stats_mode = tk.StringVar(value="1.25")
         self.boss_buff_range = tk.DoubleVar(value=0.3)
         self.boss_max_ranks = tk.BooleanVar(value=True)
 
@@ -212,7 +236,7 @@ class FE8RandomizerGUI(tk.Tk):
         ttk.Combobox(card, textvariable=self.class_mode, values=["shuffle", "random", "false"], state="readonly").grid(row=0, column=1, sticky=tk.W, padx=6)
 
         ttk.Label(card, text="Manakete count:").grid(row=1, column=0, sticky=tk.W, pady=4)
-        ttk.Spinbox(card, from_=0, to=10, textvariable=self.manakete_count, width=5).grid(row=1, column=1, sticky=tk.W, padx=6)
+        ttk.Spinbox(card, from_=0, to=34, textvariable=self.manakete_count, width=5).grid(row=1, column=1, sticky=tk.W, padx=6)
 
         ttk.Label(card, text="Omit classes:").grid(row=2, column=0, sticky=tk.W, pady=4)
         btn_frame = ttk.Frame(card)
@@ -657,10 +681,10 @@ class FE8RandomizerGUI(tk.Tk):
         bb.pack(fill=tk.X, pady=8)
 
         ttk.Label(bb, text="Growths mode:").grid(row=0, column=0, sticky=tk.W, pady=2)
-        ttk.Combobox(bb, textvariable=self.boss_growths_mode, values=["false", "random_buff", "random"], state="readonly").grid(row=0, column=1, padx=6, sticky=tk.W)
+        ttk.Combobox(bb, textvariable=self.boss_growths_mode, values=["false", "1.25", "1.3", "1.5", "random_buff", "random"], state="readonly").grid(row=0, column=1, padx=6, sticky=tk.W)
 
         ttk.Label(bb, text="Base stats mode:").grid(row=1, column=0, sticky=tk.W, pady=2)
-        ttk.Combobox(bb, textvariable=self.boss_stats_mode, values=["false", "1.3", "1.5", "random_buff", "random"], state="readonly").grid(row=1, column=1, padx=6, sticky=tk.W)
+        ttk.Combobox(bb, textvariable=self.boss_stats_mode, values=["false", "1.25", "1.3", "1.5", "random_buff", "random"], state="readonly").grid(row=1, column=1, padx=6, sticky=tk.W)
 
         ttk.Label(bb, text="Buff range:").grid(row=2, column=0, sticky=tk.W, pady=2)
         ttk.Spinbox(bb, from_=0.0, to=1.0, increment=0.1, textvariable=self.boss_buff_range, width=5).grid(row=2, column=1, padx=6, sticky=tk.W)
@@ -702,17 +726,21 @@ class FE8RandomizerGUI(tk.Tk):
         base_mean = _opt_float(self.base_mean.get())
         wpn_mean = _opt_float(self.wpn_mean.get())
 
-        bs_val = self.boss_stats_mode.get()
-        if bs_val == "false":
-            bs_val = False
-        elif bs_val not in ("random_buff", "random"):
+        def _boss_mode(value):
+            if value == "false":
+                return False
+            if value in ("random_buff", "random"):
+                return value
             try:
-                bs_val = float(bs_val)
-            except ValueError:
-                bs_val = False
+                return float(value)
+            except (TypeError, ValueError):
+                return False
 
-        return {
-            "seed": int(self.seed.get()) if self.seed.get().isdigit() else 0,
+        boss_growth_mode = _boss_mode(self.boss_growths_mode.get())
+        boss_stats_mode = _boss_mode(self.boss_stats_mode.get())
+
+        ui_config = {
+            "seed": _parse_seed_text(self.seed.get()),
             "class_randomization": {
                 "mode": self.class_mode.get(),
                 "manakete_count": self.manakete_count.get(),
@@ -826,13 +854,13 @@ class FE8RandomizerGUI(tk.Tk):
                 "omit_classes": _omit_list(self.enemy_omit.get()),
                 "boss_buffs": {
                     "growths": {
-                        "mode": _mode(self.boss_growths_mode.get(), ["random_buff", "random"]),
+                        "mode": boss_growth_mode,
                         "buff_range": self.boss_buff_range.get(),
                         "mean": None,
                         "stddev": 10,
                     },
                     "base_stats": {
-                        "mode": bs_val,
+                        "mode": boss_stats_mode,
                         "buff_range": self.boss_buff_range.get(),
                         "mean": None,
                         "stddev": 3,
@@ -841,6 +869,7 @@ class FE8RandomizerGUI(tk.Tk):
                 },
             },
         }
+        return _merge_config(self._loaded_config, ui_config)
 
     # ------------------------------------------------------------------
     # File operations
@@ -1036,6 +1065,7 @@ class FE8RandomizerGUI(tk.Tk):
             self.boss_buff_range.set(bg.get("buff_range", 0.3))
             self.boss_max_ranks.set(bb.get("max_weapon_ranks", True))
 
+            self._loaded_config = copy.deepcopy(d)
             messagebox.showinfo("Loaded", f"Loaded config from {os.path.basename(p)}")
         except Exception as e:
             messagebox.showerror("Error", f"Failed to load config:\n{e}")
